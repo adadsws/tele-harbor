@@ -17,7 +17,7 @@ from .errors import LocalDataError
 from .failure_notes import REGISTRY, _check_note, registered_notes, registry_path
 from .layout import destination, group_folder, group_id, grouped, standalone_folder
 from .local_validation import validate_local_archive
-from .reply_groups import linked_group_names, parent_for
+from .reply_groups import LINKED_NAME, linked_group_names, parent_for
 from .scan_record import ScanRecord
 from .verification_manifest import read_snapshot
 
@@ -41,12 +41,22 @@ def existing_roots(output: Path, staging: Path, peer: str) -> list[Path]:
 
 
 def legacy_files(roots: list[Path], record) -> list[Path]:
-    """只枚举头像段根的已知无 group 消息文件，清单和未知用户文件保持原位。"""
+    """只枚举合法层级的头像段根，不递归进入相册、定位目录或用户深层内容。"""
     singles = {part[0] for item in record.ordered_messages() if not item.album_id
                for part in (item.parts or ((item.mid, '', 0, False),))}
-    return [path for root in roots for path in root.rglob('*')
-            if path.is_file() and re.fullmatch(r'\[From_\d{4}-\d{2}-\d{2}-m\d+\]', path.parent.name)
-            and (match := FILE_MID.match(path.name)) and match[1] in singles]
+    if not singles:
+        return []
+    avatars = []
+    for root in roots:
+        for child in root.iterdir():
+            if re.fullmatch(r'\[From_\d{4}-\d{2}-\d{2}-m\d+\]', child.name) and child.is_dir():
+                avatars.append(child)
+            elif LINKED_NAME.fullmatch(child.name) and child.is_dir():
+                avatars.extend(path for path in child.iterdir()
+                               if re.fullmatch(r'\[From_\d{4}-\d{2}-\d{2}-m\d+\]', path.name)
+                               and path.is_dir())
+    return [path for avatar in avatars for path in avatar.iterdir()
+            if (match := FILE_MID.match(path.name)) and match[1] in singles and path.is_file()]
 
 
 def _append(path: Path, events: list[dict]) -> None:

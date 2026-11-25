@@ -37,9 +37,13 @@ Legend:
 ## Get started
 
 1. Install Python 3.11 or later and Google Chrome.
-2. Copy the [example configuration](config/config.example.json) to `config/config.local.json` and set your download location.
+2. Copy the [example configuration](config/config.example.json) to `config/config.local.json`. Defaults use project-local `downloaded` and grouped `downloading` directories; change the locations if needed.
 3. Double-click `download.bat` and sign in to Telegram in Chrome.
 4. Use the numbered menu to add groups, then select one group or all groups to download.
+
+Only one download window can use a sign-in profile at a time. If the profile is unavailable, close the earlier download window and its Chrome before retrying.
+
+Startup shows the current preparation step and waiting time. After a transfer ends, wait for file verification to finish.
 
 Choose the guide you need:
 

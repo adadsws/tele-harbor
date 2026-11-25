@@ -29,7 +29,7 @@ from .reply_groups import (LINKED_NAME, _record_moved_paths, linked_group_names,
                            parent_for, reconcile_reply_groups)
 from .file_moves import has_group_files, move_files_only
 from .local_config import load_paths
-from .media_index import existing_media_index, media_version
+from .media_index import existing_media_index, media_version, recorded_media_index
 from .progress import (date_label, file_line, group_line, media_label, media_timestamp, size_label,
                        message_count, ProgressLine)
 from .resumable import PartialFile, download_parts, verified_completed_file
@@ -854,17 +854,21 @@ def staged_batch_complete(batch: list[Message], record: ScanRecord,
 
 
 def publish_ready_staged_groups(root: Path, staging_root: Path, record: ScanRecord,
-                                *, protected_associations=None) -> int:
+                                *, protected_associations=None, trust_completed=False) -> int:
     """已确认较旧边界的完整编组可在有界续跑中发布。"""
     retire_published_associations(root, staging_root, record,protected_associations)
     reconcile_reply_groups(root, record)
     reconcile_reply_groups(staging_root, record)
     links = linked_group_names(record)
     known_text_media = set(record.media)
-    index = existing_media_index(staging_root, known_text_media=known_text_media)
-    dependency_index = existing_media_index(root, known_text_media=known_text_media)
-    for mid, files in index.items():
-        dependency_index.setdefault(mid, []).extend(files)
+    if trust_completed:
+        index = recorded_media_index((staging_root,), record)
+        dependency_index = recorded_media_index((root, staging_root), record)
+    else:
+        index = existing_media_index(staging_root, known_text_media=known_text_media)
+        dependency_index = existing_media_index(root, known_text_media=known_text_media)
+        for mid, files in index.items():
+            dependency_index.setdefault(mid, []).extend(files)
     published = 0
     for position, (anchor, batch) in enumerate(grouped(record.ordered_messages())):
         if position == 0 and not record.history_complete:
@@ -885,7 +889,8 @@ def publish_ready_staged_groups(root: Path, staging_root: Path, record: ScanReco
                        (not prior_root and (output_parent / group_folder(anchor)).is_dir()) or
                        (not prior_staging and (staging_parent / group_folder(anchor)).is_dir())))
         if changed:
-            index = existing_media_index(staging_root, known_text_media=known_text_media)
+            index = (recorded_media_index((staging_root,), record) if trust_completed else
+                     existing_media_index(staging_root, known_text_media=known_text_media))
         name = group_folder(anchor) if anchor else '未归组'
         pending = staging_parent / name
         if not has_group_files(pending):
@@ -943,6 +948,32 @@ def archive_empty_relocated_folders(root: Path, source_folders: set[Path],
             source = parent
     if total:
         detail(f'已将 {total} 个空来源目录放入 {archive_root}')
+
+
+async def cached_group_names(page: Page, identities: list[str]) -> dict[str, str]:
+    """只读已登录 Web K 缓存中的群名，缺失时由调用方使用正常进群回退。"""
+    # 2026-11-25 核对 getPeer 的缓存查询语义；不读取消息或媒体。
+    # 来源：https://github.com/morethanwords/tweb/blob/master/src/lib/appManagers/appPeersManager.ts
+    try:
+        result = await asyncio.wait_for(page.evaluate('''async identities => {
+            const manager = window.appDownloadManager?.managers?.appPeersManager;
+            if (!manager) return {};
+            const rows = await Promise.all(identities.map(async identity => {
+                try {
+                    const peer = await manager.getPeer(Number(identity));
+                    return [identity, Number(peer?.id) === Math.abs(Number(identity)) &&
+                        typeof peer?.title === 'string' ? peer.title.trim() : ''];
+                } catch { return [identity, '']; }
+            }));
+            return Object.fromEntries(rows);
+        }''', identities), timeout=3)
+    except Exception as exc:
+        detail(f'群名缓存查询不可用：{type(exc).__name__}')
+        return {}
+    if not isinstance(result, dict):
+        return {}
+    return {identity: name.strip() for identity, name in result.items()
+            if identity in identities and isinstance(name, str) and name.strip()}
 
 
 async def wait_for_login(page: Page, *, timeout: int = 300_000) -> None:
@@ -1941,18 +1972,28 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
     await asyncio.to_thread(validate_local_archive, root, staging_root, record, partial_root,
                             enabled=exact_verify and not reviewed)
     def current_media_index() -> dict[str, list[Path]]:
+        if coarse_skip:
+            return recorded_media_index((root, staging_root), record)
         known_text_media = set(record.media)
         index = existing_media_index(root, known_text_media=known_text_media)
         for mid, files in existing_media_index(staging_root, known_text_media=known_text_media).items():
             index.setdefault(mid, []).extend(files)
-        if coarse_skip:
-            # 快速模式不检查旧文件缺失或额外；逐文件模式已由共用检查预先验收。
-            for mid, value in record.results.items():
-                if value.get('status') in ('downloaded','skipped','relocated') and value.get('detail'):
-                    path = Path(value['detail'])
-                    if path.is_relative_to(root) or path.is_relative_to(staging_root):
-                        index[mid] = [path]
         return index
+
+    def index_selected_media(batch, items, contexts):
+        """快速模式只盘点本轮选中消息的媒体目录，保留未登记成品的续跑核验。"""
+        if not coarse_skip or dry_run:
+            return
+        links = linked_group_names(record)
+        folders = {destination(parent_for(base, batch[0], links), batch[0], batch, item,
+                               standalone=contexts.get(item.mid))
+                   for base in (root, staging_root) for item in items}
+        selected = {mid for item in items for mid, _kind in item.content_types}
+        for folder in folders:
+            for mid, files in existing_media_index(folder, known_text_media=set(record.media)).items():
+                if mid in selected and record.results.get(mid, {}).get('status') not in (
+                        'downloaded', 'skipped', 'relocated'):
+                    existing_index[mid] = files
 
     prior_messages = record.ordered_messages()
     prior_by_mid = {item.mid: item for item in prior_messages}
@@ -2000,7 +2041,9 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             detail(f'快速端点 m{endpoint}，服务器核对前缀 {prefix_count} 条')
             if limit is not None and prefix_count >= limit:
                 demote_unready_replies(root, staging_root, record, current_media_index())
-                publish_ready_staged_groups(root, staging_root, record,protected_associations=protected_associations)
+                publish_ready_staged_groups(root, staging_root, record,
+                                           protected_associations=protected_associations,
+                                           trust_completed=coarse_skip)
                 archive_empty_relocated_folders(root, getattr(record, 'relocated_folders', set()), staging_root)
                 print(f'[核验] 已选 {prefix_count} 条原消息均已处理', flush=True)
                 return prefix_count, 0, prefix_files, 0
@@ -2025,6 +2068,7 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
         items = [item for item in reversed(batch) if item.mid in selected and item.mid not in handled]
         if not items:
             return
+        index_selected_media(batch, items, getattr(record, 'standalone_contexts', {}))
         if not dry_run:
             from .partial_preflight import validate_pending_media
             await validate_pending_media(page, int(group_id(url)), items, record, existing_index,
@@ -2037,6 +2081,7 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                                             batch[0].mid == scanned_desc[-1].mid) or
                                             (record.history_complete and record.ordered_messages() and
                                              batch[0].mid == record.ordered_messages()[0].mid)))
+        index_selected_media(batch, items, contexts)
         if not dry_run:
             record.append([{'kind': 'standalone_context', 'mid': mid, 'context': context}
                            for mid, context in contexts.items()
@@ -2088,6 +2133,8 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             return output_parent if has_group_files(published) else staging_parent
 
         work_root = prepare_work_root()
+        # 编组调整可能改变文件位置；只重读选中目录，不扫描其他已完成历史。
+        index_selected_media(batch, items, contexts)
         total_files = sum(sum(kind in DOWNLOADABLE for _mid, kind in item.content_types)
                           if item.content_types else item.media_count for item in items)
         done_files = 0
@@ -2390,7 +2437,9 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             demote_unready_replies(root, staging_root, record, current_media_index())
             reconcile_reply_groups(root, record)
             reconcile_reply_groups(staging_root, record)
-            publish_ready_staged_groups(root, staging_root, record,protected_associations=protected_associations)
+            publish_ready_staged_groups(root, staging_root, record,
+                                       protected_associations=protected_associations,
+                                       trust_completed=coarse_skip)
             relocated_sources.update(getattr(record, 'relocated_folders', set()))
             archive_empty_relocated_folders(root, relocated_sources, staging_root)
             selected_parts = [part for item in scanned_desc if item.mid in wanted for part in item.parts]

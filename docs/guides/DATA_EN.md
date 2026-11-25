@@ -22,4 +22,6 @@ For example, a completed video moved elsewhere stays skipped in Fast mode; the o
 
 Older media directories are no longer searched for downloads or recovery. Sign-in data uses its configured directory. Recoverable archives use `~archive` under the data management root instead of the retired local directory.
 
+When relocating scan records, include their message data, migration records and live-test exclusions, and update active path references. Moving logs or editing configuration strings alone is insufficient. Stop the program first, retain configuration and data backups, verify the files and references, then preview through the actual entry point. Sign-in data, scan state and test artifacts have separate locations; downloaded files need not move with them.
+
 [Back to project README](../../README_EN.md)

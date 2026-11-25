@@ -11,6 +11,17 @@ def media_version(path: Path) -> int:
     return int(match.group(1)) if match else 0
 
 
+def recorded_media_index(roots, record) -> dict[str, list[Path]]:
+    """快速模式仅采用业务根内的完成记录；不盘点或 stat 已完成历史文件。"""
+    result = {}
+    for mid, value in record.results.items():
+        if value.get('status') in ('downloaded', 'skipped', 'relocated') and value.get('detail'):
+            path = Path(value['detail'])
+            if any(path.is_relative_to(root) for root in roots):
+                result[mid] = [path]
+    return result
+
+
 def existing_media_index(root: Path, *extra_roots: Path,
                          known_text_media: set[str] | None = None) -> dict[str, list[Path]]:
     """批量索引各业务根；连续 .v1/.v2 版本只保留最新项，普通重复不合并。"""

@@ -4,6 +4,11 @@ import hashlib
 import json
 import unittest
 import uuid
+import asyncio
+import io
+from pathlib import Path
+from contextlib import redirect_stdout
+from unittest.mock import AsyncMock, patch
 
 from telegg.browser import (bootstrap_completed_media, newest_first_media,
                             recover_interrupted_result,
@@ -16,6 +21,30 @@ from telegg.scan_record import FoundMedia, ScanRecord
 
 
 class FastGroupSkipTests(unittest.TestCase):
+    def test_fast_start_does_not_scan_whole_group_media_trees(self):
+        from telegg import browser
+        async def empty_history(*_args, **_kwargs):
+            if False:
+                yield None
+        base = Path(__file__).resolve().parents[1] / '~temp/tests' / f'fast-index-{uuid.uuid4().hex}'
+        base.mkdir(parents=True)
+        paths = {key: base / key for key in ('output', 'staging', 'partials', 'scan_records')}
+        for fast in (True, False):
+            with (self.subTest(fast=fast),
+                  patch.object(browser, 'load_paths', return_value=paths),
+                  patch.object(browser, 'SCAN_RECORD_ROOT', paths['scan_records']),
+                  patch.object(browser, 'open_group', new=AsyncMock(return_value='fixture')),
+                  patch.object(browser, 'iter_history', side_effect=empty_history),
+                  patch.object(browser, 'existing_media_index', return_value={}) as index,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(asyncio.run(browser.download_group(
+                    None, 'https://web.telegram.org/k/#-1', paths['output'], 1,
+                    False, coarse_skip=fast)), (0, 0, 0, 0))
+            if fast:
+                index.assert_not_called()
+            else:
+                self.assertGreaterEqual(index.call_count, 2)
+
     def test_album_download_order_is_newest_first_without_renaming_positions(self):
         item = Message('601', 'anchor', 1700000603, 3,
                        (('601', '', 1700000601, True),

@@ -6,7 +6,7 @@
 
 1. Double-click `download.bat`.
 2. [Choose a mode](MODES_EN.md), then select one group or “下载全部群组” (Download all groups). Check mode displays “检查” (Check).
-3. Follow the progress and “保存到” output path. The example uses `~outputs-final/downloaded`; your configuration sets the actual location.
+3. Follow the progress and “保存到” output path. The example uses `downloaded` inside the project; your configuration sets the actual location.
 
 To add your first group, see [Manage groups](GROUPS_EN.md).
 

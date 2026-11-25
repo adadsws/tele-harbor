@@ -11,11 +11,13 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from playwright.async_api import async_playwright, TimeoutError as BrowserTimeout
+from playwright.async_api import (async_playwright, Error as BrowserError,
+                                  TimeoutError as BrowserTimeout)
 
-from .browser import (audit_messages, download_group, open_group, wait_for_login,
+from .browser import (audit_messages, download_group, open_group, wait_for_login, cached_group_names,
                        DownloadTransportUnavailable)
-from .diagnostics import detail, failure, log_location, start_log
+from .diagnostics import (detail, failure, log_location, start_log,
+                          startup_step, startup_context)
 from .errors import LocalDataError
 from .group_menu import GROUPS_FILE, MODE_LABELS, choose_groups, load_groups, save_groups
 from .extra_files import check_extra_files, loose_storage_files, storage_groups
@@ -97,11 +99,11 @@ async def run(argv: list[str] | None = None) -> int:
     profile = load_paths()['chrome_profile']
     profile.mkdir(parents=True, exist_ok=True)
     print(f'[Chrome] {"无可见窗口调试" if hidden else "启动可见窗口"}，打开 Telegram Web。', flush=True)
-    async with async_playwright() as playwright:
-        context = await playwright.chromium.launch_persistent_context(
+    async with startup_context('启动浏览器驱动', async_playwright()) as playwright:
+        context = await startup_step('启动 Chrome', playwright.chromium.launch_persistent_context(
             user_data_dir=str(profile), channel='chrome', headless=hidden,
             accept_downloads=True, viewport=None,
-        )
+        ))
         page = context.pages[0] if context.pages else await context.new_page()
         failures = total_messages = total_downloaded = total_existing = total_extra = 0
         task_started = time.monotonic()
@@ -112,9 +114,11 @@ async def run(argv: list[str] | None = None) -> int:
             current_verify = mode
 
         try:
-            await page.goto('https://web.telegram.org/k/', wait_until='domcontentloaded')
+            await startup_step('连接 Telegram 网页', page.goto(
+                'https://web.telegram.org/k/', wait_until='domcontentloaded'))
             try:
-                await wait_for_login(page, timeout=15_000 if hidden else 300_000)
+                await startup_step('检查 Telegram 登录', wait_for_login(
+                    page, timeout=15_000 if hidden else 300_000))
             except BrowserTimeout:
                 if hidden:
                     print('[登录未就绪] 无可见窗口模式不自动开窗；'
@@ -127,11 +131,16 @@ async def run(argv: list[str] | None = None) -> int:
                 return 0
             if not args.groups:
                 configured = load_groups()
-                names: dict[str, str] = {}
+                names = await startup_step('读取已缓存群组名称', cached_group_names(
+                    page, [item.identity for item in configured])) if configured else {}
                 for number, item in enumerate(configured, 1):
+                    if item.identity in names:
+                        continue
                     print(f'[准备] 正在读取群组名称 {number}/{len(configured)}', flush=True)
                     try:
-                        names[item.identity] = await open_group(page, item.url, require_message=False)
+                        names[item.identity] = await startup_step(
+                            f'读取群组名称 {number}/{len(configured)}',
+                            open_group(page, item.url, require_message=False))
                     except Exception as exc:
                         detail(f'群名读取失败 {item.identity}: {type(exc).__name__}: {exc}')
                         print('  一个群组的名称暂不可用，菜单将显示编号。', flush=True)
@@ -313,6 +322,18 @@ def report_group_error(exc: Exception, number: int, total: int, url: str) -> Non
           file=sys.stderr, flush=True)
 
 
+def profile_lock_error(exc: Exception) -> bool:
+    """只识别 Chrome 启动时的独占失败，不将普通页面关闭误报为目录占用。"""
+    if not isinstance(exc, BrowserError):
+        return False
+    message = str(exc)
+    # Chromium 的退出码 21 为 PROFILE_IN_USE；部分实测只返回此码，没有 stderr。
+    # 来源：https://chromium.googlesource.com/chromium/src/+/main/content/public/common/result_codes.cc
+    return ('Failed to create a ProcessSingleton' in message or
+            ('BrowserType.launch_persistent_context:' in message and
+             '<process did exit: exitCode=21,' in message))
+
+
 def run_exit_status() -> tuple[int, str]:
     """记录所有可处理的退出；窗口被强制结束时不伪造正常结束记录。"""
     try:
@@ -324,8 +345,13 @@ def run_exit_status() -> tuple[int, str]:
     except (KeyboardInterrupt, EOFError):
         print('已中断', file=sys.stderr)
         return 130, 'interrupted'
-    except Exception:
+    except Exception as exc:
         failure('启动失败')
+        # 复用 Chrome 自身的独占保护；不强杀其他实例或删除登录锁文件。
+        if profile_lock_error(exc):
+            print('[登录目录不可用] Chrome 无法锁定登录目录，通常是另一个下载窗口或 Chrome 正在使用。\n'
+                  '请先关闭先前的下载窗口及其 Chrome，再重新运行 download.bat；'
+                  '若已关闭，请检查登录目录的写入权限。', file=sys.stderr, flush=True)
         print(f'启动失败，请查看 {log_location()}', file=sys.stderr)
         return 1, 'error'
 

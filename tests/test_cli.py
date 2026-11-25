@@ -5,14 +5,27 @@ import io
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from telegg.__main__ import run, main, report_group_error
+from telegg.__main__ import run, main, report_group_error, profile_lock_error
 from telegg.browser import DownloadTransportUnavailable
-from playwright.async_api import TimeoutError as BrowserTimeout
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
+from telegg.browser import cached_group_names
 
 
 class CliTests(unittest.TestCase):
+    def test_cached_names_are_filtered_to_known_groups_and_never_navigate(self):
+        page = AsyncMock()
+        page.evaluate.return_value = {'-1': ' fixture ', '-2': '', '-3': None, '-9': 'unrequested'}
+        self.assertEqual(asyncio.run(cached_group_names(page, ['-1', '-2', '-3'])), {'-1': 'fixture'})
+        page.goto.assert_not_awaited()
+
+    def test_unavailable_name_cache_returns_empty_for_normal_navigation_fallback(self):
+        page = AsyncMock()
+        page.evaluate.side_effect = BrowserError('synthetic cache unavailable')
+        self.assertEqual(asyncio.run(cached_group_names(page, ['-1'])), {})
+        page.goto.assert_not_awaited()
+
     def test_lifecycle_records_success_failure_help_bad_arguments_and_interrupt(self):
         cases=[(0, None, 0, 'completed'), (1, None, 1, 'incomplete'),
                (None, SystemExit(0), 0, 'cli'), (None, SystemExit(2), 2, 'cli'),
@@ -38,6 +51,46 @@ class CliTests(unittest.TestCase):
                                'https://web.telegram.org/k/#-1')
         self.assertIn('[下载连接中断]',output.getvalue())
         self.assertIn('断点已保留',output.getvalue())
+
+    def test_profile_lock_failure_explains_recovery_without_leaking_browser_details(self):
+        error = BrowserError('Failed to create a ProcessSingleton for your profile directory. '
+                             'private browser launch details')
+        output = io.StringIO()
+        with (patch('telegg.__main__.start_log'), patch('telegg.__main__.detail'),
+              patch('telegg.__main__.failure') as log,
+              patch('telegg.__main__.run', new=lambda: None),
+              patch('telegg.__main__.asyncio.run', side_effect=error),
+              redirect_stderr(output), self.assertRaises(SystemExit) as stopped):
+            main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn('[登录目录不可用]', output.getvalue())
+        self.assertIn('先关闭先前的下载窗口', output.getvalue())
+        self.assertIn('写入权限', output.getvalue())
+        self.assertNotIn('private browser launch details', output.getvalue())
+        log.assert_called_once_with('启动失败')
+
+    def test_unrelated_browser_failure_is_not_reported_as_profile_lock(self):
+        output = io.StringIO()
+        with (patch('telegg.__main__.start_log'), patch('telegg.__main__.detail'),
+              patch('telegg.__main__.failure'),
+              patch('telegg.__main__.run', new=lambda: None),
+              patch('telegg.__main__.asyncio.run', side_effect=BrowserError('Chrome not installed')),
+              redirect_stderr(output), self.assertRaises(SystemExit) as stopped):
+            main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertNotIn('[登录目录不可用]', output.getvalue())
+        self.assertIn('启动失败，请查看', output.getvalue())
+
+    def test_profile_exit_code_is_only_recognized_in_browser_launch_errors(self):
+        launch = 'BrowserType.launch_persistent_context: Target page, context or browser has been closed\n'
+        exited = ' - [pid=42] <process did exit: exitCode=21, signal=null>'
+        self.assertTrue(profile_lock_error(BrowserError(launch + exited)))
+        for error in (BrowserError('Page.goto: closed\n' + exited),
+                      BrowserError(launch + exited.replace('=21,', '=210,')),
+                      BrowserError(launch + exited.replace('=21,', '=1,')),
+                      RuntimeError(launch + exited)):
+            with self.subTest(error=error):
+                self.assertFalse(profile_lock_error(error))
 
     def test_page_timeout_is_distinct_from_download_connection_failure(self):
         output = io.StringIO()

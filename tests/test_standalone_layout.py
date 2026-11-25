@@ -12,12 +12,38 @@ from telegg.album_context import batch_contexts, context_from_album, preceding_a
 from telegg.errors import LocalDataError, RemoteFileError
 from telegg.failure_notes import REGISTRY, registered_notes, write_failure_note
 from telegg.layout import Message, destination, group_folder
-from telegg.layout_migration import build_plan, execute_plan, stamp
+from telegg.layout_migration import build_plan, execute_plan, stamp, legacy_files
 from telegg.scan_record import FoundMedia, ScanRecord
 from telegg.verification_manifest import read_snapshot, verified_digest
 
 
 class StandaloneLayoutTests(unittest.TestCase):
+    def test_legacy_probe_checks_direct_and_linked_avatars_without_entering_media_trees(self):
+        root = Path(__file__).resolve().parents[1] / '~temp/tests' / f'legacy-probe-{uuid4().hex}'
+        direct = root / '[From_2023-11-15-m10]'
+        linked = root / '[From_2023-11-15-m20] 关联组' / '[From_2023-11-15-m20]'
+        for folder in (direct, linked):
+            folder.mkdir(parents=True)
+        first = direct / '2023-11-15-m11_text.txt'
+        second = linked / '2023-11-15-m21_1_777.bin'
+        first.write_text('fixture', encoding='utf-8')
+        second.write_bytes(b'fixture')
+        album = direct / '2023-11-15-g123'
+        album.mkdir()
+        (album / '2023-11-15-m11_text.txt').write_text('valid album content', encoding='utf-8')
+        # 真实停顿发生于 scandir 深层目录；该目录不属于旧布局候选范围。
+        original_iterdir = Path.iterdir
+        def checked_iterdir(path):
+            if path == album:
+                raise AssertionError('must not enumerate album contents')
+            return original_iterdir(path)
+        record = ScanRecord(root / 'record.jsonl')
+        record.record_scan([Message('11', 'fixture', 1700000000, 0),
+                            Message('21', '', 1700000000, 1)], reached_oldest=False)
+        with patch.object(Path, 'rglob', side_effect=AssertionError('recursive probe forbidden')):
+            with patch.object(Path, 'iterdir', new=checked_iterdir):
+                self.assertEqual(set(legacy_files([root], record)), {first, second})
+
     def test_requested_structure_and_first_group_boundary(self):
         album = Message('4294967396', '', 1700000000, 1, album_id='1234567890')
         single = Message('4294967406', '', 1700000001, 1)

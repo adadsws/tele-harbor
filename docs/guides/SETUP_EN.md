@@ -9,6 +9,12 @@
 
 The first run needs internet access for setup. Use an account that can view your target groups.
 
-The example saves files to `~outputs-final/downloaded` inside the project. You can change this in the configuration.
+Preparation identifies the browser driver, Chrome, page connection, sign-in check and group-name lookup. Steps taking over five seconds keep showing elapsed time; local diagnostic logs record their duration. Names come from the signed-in page's cache first; only missing names require opening individual chats. Preparation before the menu is not a download.
+
+The `chrome_profile` location is independent of downloads, staging and partial files. If the Chrome window itself is slow to appear, check profile I/O first. Before changing its location, close this project's Chrome, copy the sign-in data, retain the old directory and a configuration backup, then verify sign-in and the actual entry point. Rebuildable caches do not justify clearing account data.
+
+If the sign-in profile is unavailable, close the earlier download window and its Chrome before restarting. Multiple download instances cannot share one profile. If all such windows are closed, check write permissions for the profile directory; keep its lock files and sign-in data intact.
+
+Example paths are relative to the project root: finished files use `downloaded`; staging and partials use `downloading/groups` and `downloading/partials`; sign-in and scan state use `.local/chrome-profile` and `.local/telegram-state/scan-records`; test artifacts use `~temp/tests`. You can change these in the configuration.
 
 [Back to project README](../../README_EN.md)

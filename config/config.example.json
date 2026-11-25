@@ -1,9 +1,9 @@
 {
   "groups": [],
-  "output": "~outputs-final/downloaded",
-  "staging": "~outputs-intermediate/telegram/groups",
-  "partials": "~outputs-intermediate/telegram/partials",
-  "chrome_profile": "~temp/telegram/chrome-profile",
-  "scan_records": "~outputs-intermediate/telegram/scan-records",
+  "output": "downloaded",
+  "staging": "downloading/groups",
+  "partials": "downloading/partials",
+  "chrome_profile": ".local/chrome-profile",
+  "scan_records": ".local/telegram-state/scan-records",
   "test_artifacts": "~temp/tests"
 }

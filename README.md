@@ -32,9 +32,13 @@
 ## 开始使用
 
 1. 安装 Python 3.11 或更高版本，以及 Google Chrome。
-2. 复制一份 [配置示例](config/config.example.json)，保存为 `config/config.local.json`，设置下载位置。
+2. 复制一份 [配置示例](config/config.example.json)，保存为 `config/config.local.json`；默认使用项目内 `downloaded` 和分组的 `downloading`，可自行修改位置。
 3. 双击 `download.bat`，在打开的 Chrome 中登录 Telegram。
 4. 按数字菜单添加群组，选择一个群组或全部群组开始下载。
+
+同一登录目录一次只能打开一个下载窗口；提示登录目录不可用时，先关闭原下载窗口及其 Chrome，再重试。
+
+启动时会显示当前准备步骤和等待时间；文件传输结束后仍需等待校验完成。
 
 按需要查看对应指南：
 
