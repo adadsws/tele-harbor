@@ -39,12 +39,15 @@ class ReplyGroupTests(unittest.TestCase):
                 content.write_bytes(b'fixture')
                 record.record_content_file(item.mid, content)
                 record.record_result(item.mid, 'saved_content')
+                from telegg.content_archive import save_group_manifest
+                save_group_manifest(folder,[item])
             checked = []
-            def publish(old, new):
+            from telegg.publication import merge_staged_group
+            def publish(old, new, *args):
                 self.assertTrue((new.parent / '关联清单.json').is_file())
                 checked.append(new)
-                return move_files_only(old, new)
-            with patch('telegg.browser.move_files_only', side_effect=publish):
+                return merge_staged_group(old,new,*args)
+            with patch('telegg.browser.merge_staged_group', side_effect=publish):
                 self.assertEqual(publish_ready_staged_groups(root, staging, record), 2)
             self.assertEqual(len(checked), 2)
             self.assert_replies(root / names[target.mid], [('101', '100')])
@@ -109,13 +112,15 @@ class ReplyGroupTests(unittest.TestCase):
                 record.record_content_file(item.mid, content)
                 record.record_result(item.mid, 'saved_content')
             self.assertFalse(record.history_complete)
+            from telegg.content_archive import save_group_manifest
+            save_group_manifest(target_folder,[target]);save_group_manifest(source_folder,[source])
             self.assertEqual(reconcile_reply_groups(root, record), 0)
-            self.assertFalse((root / parent / '关联清单.json').exists())
+            self.assert_replies(root / parent,[('101','100')])
             self.assertEqual(publish_ready_staged_groups(root, staging, record), 1)
             self.assertTrue((root / parent / group_folder(source) / '组清单.txt').is_file())
             self.assert_replies(root / parent, [('101', '100')])
 
-    def test_unready_reply_moves_file_to_staging_before_linking_output(self):
+    def test_unready_reply_keeps_published_file_and_never_demotes_it(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             root, staging = base / 'downloaded', base / 'downloading'
@@ -126,11 +131,11 @@ class ReplyGroupTests(unittest.TestCase):
             original = root / group_folder(source)
             original.mkdir()
             (original / 'media.bin').write_bytes(b'file')
-            self.assertEqual(demote_unready_replies(root, staging, record, {}), 1)
-            self.assertEqual(reconcile_reply_groups(root, record), 0)
-            self.assertFalse((root / '[From_2023-11-15-m100] 关联组').exists())
-            self.assertTrue((staging / '[From_2023-11-15-m100] 关联组' /
-                             group_folder(source) / 'media.bin').is_file())
+            self.assertEqual(demote_unready_replies(root, staging, record, {}), 0)
+            self.assertEqual(reconcile_reply_groups(root, record), 1)
+            self.assertEqual((root / '[From_2023-11-15-m100] 关联组' /
+                             group_folder(source) / 'media.bin').read_bytes(),b'file')
+            self.assertFalse(staging.exists())
 
     def test_chain_connects_three_groups_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temp:

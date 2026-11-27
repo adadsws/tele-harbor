@@ -109,6 +109,69 @@ class FastGroupSkipTests(unittest.TestCase):
                                                      conflicting, record, index), set())
         self.assertEqual((conflicting / path.name).read_bytes(), b'other')
 
+    def test_missing_completed_source_keeps_entire_message_and_records_in_place(self):
+        # 真实 WinError 3 的变体：同一相册的一个登记文件已被用户移走。
+        root = load_paths()['test_artifacts'] / f'missing-relocation-{uuid.uuid4().hex}'
+        old, target = root / 'old', root / 'new'
+        old.mkdir(parents=True)
+        paths = [old / f'2023-11-15-m{mid}_{index}_777.bin'
+                 for index, mid in enumerate(('401', '402'), 1)]
+        paths[0].write_bytes(b'fixture')
+        item = Message('401', '', 1700000401, 2,
+                       (('401', '', 1700000401, True), ('402', '', 1700000402, True)),
+                       (('401', 'video'), ('402', 'video')))
+        record = ScanRecord(root / 'scan.jsonl')
+        media = {mid: FoundMedia(item.mid, i, mid, 7)
+                 for i, mid in enumerate(('401', '402'), 1)}
+        record.record_discovered(item.mid, list(media.values()))
+        index = {mid: [path] for mid, path in zip(media, paths)}
+        for mid, path in zip(media, paths):
+            record.record_result(mid, 'downloaded', detail=str(path), naming_revision=3)
+            record.record_content_file(mid, root / f'{mid}.json')
+        before = record.path.read_bytes()
+        self.assertEqual(relocate_completed_message(item, item, media, target, record, index), set())
+        self.assertEqual(record.path.read_bytes(), before)
+        self.assertEqual(paths[0].read_bytes(), b'fixture')
+        self.assertFalse(target.exists())
+        self.assertEqual(reusable_message_count(item, item, media, target, record, index,
+                                                trust_missing=True), 2)
+        self.assertIsNone(reusable_message_count(item, item, media, target, record, index))
+
+    def test_relocation_concurrent_source_loss_is_a_local_error_without_state_upgrade(self):
+        from telegg.errors import LocalDataError
+        root = load_paths()['test_artifacts'] / f'relocation-race-{uuid.uuid4().hex}'
+        old = root / 'old'
+        old.mkdir(parents=True)
+        path = old / '2023-11-15-m404_1_777.bin'
+        path.write_bytes(b'fixture')
+        item = Message('404', '', 1700000404, 1,
+                       (('404', '', 1700000404, True),), (('404', 'video'),))
+        record = ScanRecord(root / 'scan.jsonl')
+        found = FoundMedia('404', 1, '404', 7)
+        record.record_discovered('404', [found])
+        record.record_result('404', 'downloaded', detail=str(path), naming_revision=3)
+        record.record_content_file('404', root / 'content.json')
+        before = record.path.read_bytes()
+        with patch.object(Path, 'rename', side_effect=FileNotFoundError('concurrent change')):
+            with self.assertRaises(LocalDataError):
+                relocate_completed_message(item, item, {'404': found}, root / 'new',
+                                           record, {'404': [path]})
+        self.assertEqual(record.path.read_bytes(), before)
+
+    def test_staging_missing_recorded_media_cannot_be_published(self):
+        from telegg.browser import staged_batch_complete
+        root = load_paths()['test_artifacts'] / f'missing-staging-{uuid.uuid4().hex}'
+        record = ScanRecord(root / 'scan.jsonl')
+        item = Message('404', '', 1700000404, 1,
+                       (('404', '', 1700000404, True),), (('404', 'video'),))
+        found = FoundMedia('404', 1, '404', 7)
+        record.record_discovered('404', [found])
+        path = root / 'missing' / '2023-11-15-m404_1_777.bin'
+        record.record_result('404', 'downloaded', detail=str(path), naming_revision=3)
+        before = record.path.read_bytes()
+        self.assertFalse(staged_batch_complete([item], record, {'404': [path]}))
+        self.assertEqual(record.path.read_bytes(), before)
+
     def test_interrupted_result_recovers_only_from_complete_committed_file(self):
         root = load_paths()['test_artifacts'] / f'interrupted-{uuid.uuid4().hex}'
         item = Message('303', 'anchor', 1700000303, 1,

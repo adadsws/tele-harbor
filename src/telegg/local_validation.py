@@ -115,7 +115,12 @@ def validate_local_archive(root: Path, staging: Path, record, partials: Path,
         allowed_segments.update(segments)
         for segment in segments:
             if segment.is_dir() and any(segment.rglob('*')):
-                _check_manifest(segment, batch)
+                # 同组可以分布两根，暂存新缺项可共用成品侧已核验的完整段内清单。
+                if (segment/'段内清单.json').is_file():
+                    _check_manifest(segment,batch)
+                else:
+                    other=next((p for p in segments if p!=segment and (p/'段内清单.json').is_file()),None)
+                    _check_manifest(other or segment,batch)
         for item in batch:
             context = getattr(record, 'standalone_contexts', {}).get(item.mid)
             folders = {destination(parent, anchor, batch, item, standalone=context) for parent in parents}
@@ -143,5 +148,5 @@ def validate_local_archive(root: Path, staging: Path, record, partials: Path,
         for manifest in base.rglob('段内清单.json'):
             if manifest.parent not in allowed_segments:
                 raise LocalDataError(f'头像段目录不符合记录：{manifest.parent}')
-    _check_links(root, record, by_mid, allow_incomplete=bool(allow_missing))
+    _check_links(root, record, by_mid, allow_incomplete=True)
     _check_links(staging, record, by_mid, allow_incomplete=True)

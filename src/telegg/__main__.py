@@ -25,6 +25,7 @@ from .layout_migration import migrate_group_layout
 from .layout import group_id
 from .local_config import checked_path, load_paths
 from .storage_review import inspect_group, finish_review
+from .run_status import IssueCounts, summary_lines
 
 
 def output_path(value: str) -> Path:
@@ -157,6 +158,7 @@ async def run(argv: list[str] | None = None) -> int:
                 reviewing = current_verify in ('exact','extras') and not migrating and args.audit_messages is None and not args.dry_run
                 existing_reviews = {}
                 download_failures = {}
+                group_issues = {}
                 if current_verify == 'extras':
                     validate_extra_options(args)
                 if reviewing:
@@ -209,13 +211,16 @@ async def run(argv: list[str] | None = None) -> int:
                             on_group_open = lambda title, identity=group_id(url): names.__setitem__(identity, title)
                         if reviewing:
                             existing_reviews[url] = await inspect_group(page, url, args.output, staging, partials)
+                        counts = IssueCounts()
                         count, done, skipped, failed = await download_group(
                             page, url, args.output, args.limit, args.dry_run,
                             on_group_open, args.full_scan, getattr(args, 'pause_at_oldest', False),
                             current_verify == 'exact',
                             current_verify in ('fast','exact'),
                             reviewed=reviewing,
+                            issues=counts,
                         )
+                        group_issues[url] = counts
                         failures += failed
                         download_failures[url] = failed
                         total_messages += count
@@ -223,9 +228,11 @@ async def run(argv: list[str] | None = None) -> int:
                         total_existing += skipped
                         detail(f'GROUP_RESULT index={group_number} messages={count} '
                                f'downloaded={done} existing={skipped} failed={failed}')
-                        print(f'[群组 {group_number}/{len(groups)} 完成] 已处理原消息 {count}，'
-                              f'新下载 {done}，已有 {skipped}，失败 {failed}，'
-                              f'耗时 {time.monotonic() - group_started:.1f} 秒', flush=True)
+                        label = f'群组 {group_number}/{len(groups)} ' + ('未完成' if failed else '完成')
+                        print('\n'.join(summary_lines(label, count, done, skipped, failed, counts,
+                                                     time.monotonic() - group_started)), flush=True)
+                        if failed:
+                            print(f'  [日志] {log_location()}', flush=True)
                     except Exception as exc:
                         failures += 1
                         download_failures[url] = download_failures.get(url,0)+1
@@ -260,9 +267,11 @@ async def run(argv: list[str] | None = None) -> int:
                                         continue
                                     print('[继续下载] 修正后继续本群未完成的新内容',flush=True)
                                     await inspect_group(page,review.url,args.output,staging,partials)
+                                    counts = IssueCounts()
                                     count,done,skipped,failed = await download_group(
                                         page,review.url,args.output,args.limit,False,
-                                        exact_verify=True,coarse_skip=True,reviewed=True)
+                                        exact_verify=True,coarse_skip=True,reviewed=True,issues=counts)
+                                    group_issues[review.url] = counts
                                     failures += failed-download_failures.get(review.url,0)
                                     total_messages += count
                                     total_downloaded += done
@@ -279,9 +288,10 @@ async def run(argv: list[str] | None = None) -> int:
                 elif args.audit_messages is not None:
                     print(f'\n[本次总计] 已核对原消息 {total_messages}，失败 {failures}，未下载', flush=True)
                 else:
-                    print(f'\n[本次总计] 已处理原消息 {total_messages}，新下载 {total_downloaded}，'
-                          f'已有 {total_existing}，失败 {failures}，'
-                          f'耗时 {time.monotonic() - task_started:.1f} 秒', flush=True)
+                    counts = IssueCounts(sum(value.attachments for value in group_issues.values()),
+                                         sum(value.verification for value in group_issues.values()))
+                    print('\n' + '\n'.join(summary_lines('本次总计', total_messages, total_downloaded,
+                          total_existing, failures, counts, time.monotonic() - task_started)), flush=True)
                 if args.groups:
                     return 1 if failures else 0
                 print('[菜单] 本次群组获取已结束，返回主菜单。', flush=True)

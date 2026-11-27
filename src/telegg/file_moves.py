@@ -3,6 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from .errors import LocalDataError
+from .local_config import load_paths
+
+
+def require_forward_storage_move(source: Path, target: Path, roots=None) -> None:
+    """成品不能回流暂存；同根整理和暂存向成品发布保持可用。"""
+    if roots is None:
+        paths=load_paths()
+        roots=(paths['output'],paths['staging'])
+    published,staging=(Path(path).resolve() for path in roots)
+    if source.resolve().is_relative_to(published) and target.resolve().is_relative_to(staging):
+        raise LocalDataError('禁止将 downloaded 中的文件移回 downloading；已保留成品原位')
 
 
 def has_group_files(path: Path) -> bool:
@@ -13,6 +25,7 @@ def move_files_only(source: Path, target: Path) -> int:
     """仅逐个移动文件并重建目标目录结构，不迁移任何目录本身。"""
     if not source.is_dir():
         return 0
+    require_forward_storage_move(source,target)
     source, target = source.resolve(), target.resolve()
     if target.is_relative_to(source) or source.is_relative_to(target):
         raise RuntimeError('逐文件移动的来源与目标不能嵌套')

@@ -62,8 +62,17 @@ def save_text_file(folder: Path, part: tuple[str, str, int, bool]) -> Path | Non
     return path
 
 
-def save_group_manifest(folder: Path, batch: list[Message]) -> Path:
-    """顺序记录头像段中各相册 ID 和原消息 ID，不保存正文。"""
+def has_segment_payload(folder: Path) -> bool:
+    """段内清单及其历史版本本身不构成内容，空子目录也不构成内容。"""
+    if not folder.is_dir():
+        return False
+    return any(path.is_file() and (path.parent != folder or
+               not re.fullmatch(r'段内清单(?:\.v[1-9]\d*)?\.json', path.name))
+               for path in folder.rglob('*'))
+
+
+def save_group_manifest(folder: Path, batch: list[Message], *, create: bool = True) -> Path:
+    """记录头像段身份；create=False 只检查旧清单缩小/路径冲突，不创建或改写。"""
     rows = [{'grouped_id': item.album_id or None,
              'message_ids': [part[0] for part in item.parts] or [item.mid]}
             for item in batch]
@@ -77,12 +86,16 @@ def save_group_manifest(folder: Path, batch: list[Message]) -> Path:
         next_ids = {mid for row in rows for mid in row['message_ids']}
         if previous_ids - next_ids:
             raise RuntimeError('头像段清单缩小，拒绝覆盖；需重新确认完整头像段')
+        if not create:
+            return path
         versions = [int(match.group(1)) for old in folder.glob('段内清单.v*.json')
                     if (match := re.fullmatch(r'段内清单\.v([1-9]\d*)\.json', old.name))]
         archived = folder / f'段内清单.v{max(versions, default=0) + 1}.json'
         path.rename(archived)
     if path.exists():
         raise RuntimeError(f'组清单路径不是文件：{path}')
+    if not create:
+        return path
     folder.mkdir(parents=True, exist_ok=True)
     with path.open('xb') as stream:
         stream.write(encoded)

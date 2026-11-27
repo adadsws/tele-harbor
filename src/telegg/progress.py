@@ -88,7 +88,7 @@ def remaining_label(done: int, total: int, speed: float | None) -> str:
 def group_line(done: int, total: int) -> str:
     if total == 0:
         return '  [本段] 无文件，消息内容已保存'
-    return f'  [本段] {bar(done, total)} {done}/{total} 个文件'
+    return f'  [本段] {bar(done, total)} 已处理 {done}/{total} 个文件'
 
 
 def file_line(mid: str, position: int, total_files: int,

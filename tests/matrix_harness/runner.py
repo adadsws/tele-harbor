@@ -43,7 +43,7 @@ def sample(paths, group_number, max_mib, sample_kind='latest'):
         r = ScanRecord(paths['scan_records'] / f'{group.identity}.jsonl')
         batches = ([[max(r.messages.values(), key=lambda m: max(int(p[0]) for p in m.parts))]]
                    if sample_kind == 'latest' else [batch for _, batch in grouped(r.ordered_messages())
-                   if any(not m.album_id for m in batch)])
+                   if sample_kind == 'recorded' or any(not m.album_id for m in batch)])
         for batch in batches:
             candidate = sample_batch(r, group, number, batch, max_mib, sample_kind)
             if candidate is not None:
@@ -70,7 +70,7 @@ def sample_batch(r, group, number, batch, max_mib, sample_kind):
         return None
     singles = {mid for item in batch if not item.album_id for mid, _ in item.content_types}
     large = [mid for mid, size in sizes.items() if size > 3 * 1024 * 1024
-             and (sample_kind == 'latest' or mid in singles)]
+             and (sample_kind != 'standalone' or mid in singles)]
     if not large or sum(sizes.values()) > max_mib * 1024 * 1024:
         return None
     info = {'group_number': number, 'peer': group.identity, 'files': source,
@@ -239,8 +239,9 @@ def main(argv=None):
                         help='自动实测默认无可见窗口；仅明确选择 visible 时显示 Chrome')
     parser.add_argument('--source-group', type=int, help='原配置中的群组序号，默认选最小可用样本')
     parser.add_argument('--max-sample-mib', type=int, default=80)
-    parser.add_argument('--sample-kind', choices=('latest', 'standalone'), default='latest',
-                        help='standalone 选完整历史头像段，仅在隔离运行副本控制服务器历史起点')
+    parser.add_argument('--sample-kind', choices=('latest', 'standalone', 'recorded'), default='latest',
+                        help='standalone/recorded 选完整历史头像段；recorded 也允许纯相册，'
+                             '仅在隔离运行副本控制服务器历史起点')
     parser.add_argument('--resume', help='续跑已有隔离批次，同版本已通过项跳过')
     args = parser.parse_args(argv)
     if args.list or not args.run:

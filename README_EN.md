@@ -4,6 +4,8 @@
 
 Download files and text from Telegram groups on Windows and organize them by conversation structure.
 
+The console separates attachment failures, unfinished message checks and other errors. Fast mode trusts existing completion records without rebuilding empty folders or manifest-only shells; see [Download and resume](docs/guides/DOWNLOADS_EN.md).
+
 ## Result preview
 
 Fictional example; manifests and other supporting files are omitted:
@@ -44,6 +46,10 @@ Legend:
 Only one download window can use a sign-in profile at a time. If the profile is unavailable, close the earlier download window and its Chrome before retrying.
 
 Startup shows the current preparation step and waiting time. After a transfer ends, wait for file verification to finish.
+
+Temporary server errors trigger one automatic reconnection. Persistent failures keep their partial downloads and unfinished status; see [Download and resume](docs/guides/DOWNLOADS_EN.md).
+
+Files already in `downloaded` stay there when other members are missing or fail. Missing attachments download into staging and merge forward only after verification, without overwriting existing files.
 
 Choose the guide you need:
 

@@ -204,16 +204,19 @@ async def download_parts(partial: PartialFile, fetch: Callable[[int, int], Await
                     raise RuntimeError(f'Telegram 分片长度不符：{len(data)} / {wanted}')
                 return data
             except Exception as exc:
+                # 服务器文件错误交给上层刷新一次连接/引用；关闭的页面继续重试也不会恢复。
+                if isinstance(exc, RemoteFileError) or type(exc).__name__ == 'TargetClosedError':
+                    raise
                 if attempt == 2:
-                    if isinstance(exc, RemoteFileError):
-                        raise
                     raise RuntimeError(f'分片偏移 {offset} 连续失败：{type(exc).__name__}: {exc}') from exc
                 await asyncio.sleep(attempt + 1)
         raise AssertionError('分片重试应已返回或抛错')
 
     while partial.offset < partial.size:
+        # 每次启动/续跑先验证一个真实分片，避免不可读资源同时触发四路失败和重复重试。
+        width = 1 if partial.offset == resumed else 4
         offsets = list(range(partial.offset,
-                             min(partial.size, partial.offset + 4 * partial.chunk_size),
+                             min(partial.size, partial.offset + width * partial.chunk_size),
                              partial.chunk_size))
         tasks = [asyncio.create_task(fetch_one(offset, min(partial.chunk_size, partial.size - offset)))
                  for offset in offsets]

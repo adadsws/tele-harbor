@@ -254,6 +254,19 @@ class SessionEntryTests(unittest.TestCase):
                     self.assertEqual(await page.evaluate('window.nativeCalls'), 0)
                     self.assertTrue(await page.evaluate('window.lastOptions.noRetry'))
                     self.assertTrue(await page.evaluate('window.lastOptions.noErrorBox'))
+                    for reference_error in ('FILE_REFERENCE_EXPIRED', 'FILE_REFERENCE_INVALID',
+                                            'FILE_REFERENCE_EMPTY'):
+                        await page.evaluate('''type => {
+                            window.appDownloadManager.managers.apiManager.invokeApi = async () => {
+                                throw {code: 400, type};
+                            };
+                        }''', reference_error)
+                        with self.assertRaises(RemoteFileError) as failed:
+                            await fetch_resume_part(page, {'kind': 'document', 'mid': '42',
+                                'id': '777', 'dc': 4, 'peer': '-1', 'thumb': ''}, 0, 1024)
+                        self.assertEqual((failed.exception.code, failed.exception.error_type),
+                                         (400, reference_error))
+                        self.assertEqual(await page.evaluate('window.nativeCalls'), 0)
                 finally:
                     await browser.close()
         asyncio.run(scenario())
@@ -408,6 +421,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_transport_timeout_reopens_download_page_and_retries_same_media(self):
         scan = MagicMock()
+        scan.is_closed.return_value = False
         replacement = MagicMock()
         scan.context.new_page = AsyncMock(return_value=replacement)
         task = MagicMock(media_mid='42')
@@ -425,6 +439,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_persistent_transport_timeout_stops_after_one_page_rebuild(self):
         scan = MagicMock()
+        scan.is_closed.return_value = False
         replacement = MagicMock()
         replacement.close = AsyncMock()
         scan.context.new_page = AsyncMock(return_value=replacement)
@@ -440,6 +455,7 @@ class BrowserTests(unittest.TestCase):
 
     def test_recovery_page_open_failure_stops_batch(self):
         scan = MagicMock()
+        scan.is_closed.return_value = False
         replacement = MagicMock()
         replacement.close = AsyncMock()
         scan.context.new_page = AsyncMock(return_value=replacement)

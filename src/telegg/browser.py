@@ -27,13 +27,16 @@ from .layout import (Message, destination, group_folder, group_id, group_root, g
                      message_url, same_avatar_group, safe_name)
 from .reply_groups import (LINKED_NAME, _record_moved_paths, linked_group_names,
                            parent_for, reconcile_reply_groups)
-from .file_moves import has_group_files, move_files_only
+from .file_moves import has_group_files, move_files_only,require_forward_storage_move
+from .publication import merge_staged_group
 from .local_config import load_paths
 from .media_index import existing_media_index, media_version, recorded_media_index
 from .progress import (date_label, file_line, group_line, media_label, media_timestamp, size_label,
                        message_count, ProgressLine)
 from .resumable import PartialFile, download_parts, verified_completed_file
 from .scan_record import FoundMedia, ScanRecord
+from .run_status import IssueCounts, incomplete_messages
+from .content_archive import has_segment_payload
 from .verification_manifest import verified_digest, read_snapshot
 from .errors import LocalDataError, RemoteFileError
 from .failure_notes import retire_failure_note, write_failure_note
@@ -334,38 +337,8 @@ def pending_reply_target(batch: list[Message], record: ScanRecord,
 
 def demote_unready_replies(root: Path, staging_root: Path, record: ScanRecord,
                            existing_index: dict[str, list[Path]]) -> int:
-    """把尚未形成完整关联的成品组移回暂存，消除裸露的引用标记。"""
-    if not root.is_dir():
-        return 0
-    links = linked_group_names(record)
-    moves: list[tuple[Path, Path]] = []
-    for anchor, batch in grouped(record.ordered_messages()):
-        if anchor is None or not pending_reply_target(batch, record, existing_index, root):
-            continue
-        candidates = list(dict.fromkeys((parent_for(root, anchor, links) / group_folder(anchor),
-                                         root / group_folder(anchor))))
-        present = [source for source in candidates if has_group_files(source)]
-        if len(present) > 1:
-            raise RuntimeError(f'引用组成品位置不唯一：{group_folder(anchor)}')
-        if present:
-            source = present[0]
-            moves.append((source, parent_for(staging_root, anchor, links) / source.name))
-    for source in root.iterdir():
-        # 只识别历史引用标记以隔离未齐旧数据；现行规范不再生成此类文件。
-        if has_group_files(source) and not LINKED_NAME.fullmatch(source.name) and any(
-                source.rglob('%引用目标*.txt')) and not any(old == source for old, _ in moves):
-            moves.append((source, staging_root / source.name))
-    for source, target in moves:
-        if has_group_files(target):
-            raise RuntimeError(f'引用组暂存目标已存在，未覆盖：{target}')
-    for source, target in moves:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        move_files_only(source, target)
-        _record_moved_paths(record, source, target)
-        if not hasattr(record, 'relocated_folders'):
-            record.relocated_folders = set()
-        record.relocated_folders.add(source)
-    return len(moves)
+    """兼容旧调用；未齐引用只保留状态，禁止把成品反向搬回暂存。"""
+    return 0
 
 
 def resume_endpoint(record: ScanRecord,
@@ -569,6 +542,24 @@ class MediaTask:
     position: int = 1
     total_files: int = 1
     archive_root: Path | None = None
+    published_root: Path | None = None
+    staging_root: Path | None = None
+
+
+def member_storage_folder(folder: Path, mid: str, index, published: Path, staging: Path,
+                          *, content_path=None) -> Path:
+    """已存在成员保持所属根；新缺项落暂存，同一规范相对位置不变。"""
+    base=published if folder.is_relative_to(published) else staging
+    relative=folder.relative_to(base)
+    candidates=index.get(mid,[])
+    old=Path(content_path) if content_path else None
+    if old is not None and old.suffix.lower()=='.txt' and old.is_file():
+        candidates=[old]
+    if len(candidates)==1:
+        for root in (published,staging):
+            if candidates[0].is_relative_to(root):
+                return root/relative
+    return staging/relative
 
 
 @dataclass(slots=True)
@@ -624,7 +615,8 @@ def verified_group_signature(batch: list[Message],
 def reusable_message_count(item: Message, prior: Message | None,
                            media: dict[str, FoundMedia], folder: Path,
                            record: ScanRecord, existing_index: dict[str, list[Path]],
-                           *, check_mark: bool = True) -> int | None:
+                           *, check_mark: bool = True, trust_missing: bool = False,
+                           additional_folders=()) -> int | None:
     """混合编组中按消息跳过已完成附件，未完成消息仍进入下载流程。"""
     if prior != item or not item.content_types:
         return None
@@ -640,10 +632,15 @@ def reusable_message_count(item: Message, prior: Message | None,
     expected = {mid for mid, kind in item.content_types if kind in DOWNLOADABLE}
     if expected != set(media) or (expected and item.mid not in record.discovered):
         return None
+    # 快速模式信任旧完成记录。缺件不能触发半相册搬运或擅自补下载；逐文件模式另行检查。
+    missing_recorded = trust_missing and any(
+        len(existing_index.get(mid, [])) == 1 and not existing_index[mid][0].exists()
+        for mid in expected)
     for mid in expected:
         files = existing_index.get(mid, [])
-        if (len(files) != 1 or files[0].parent != folder
+        if (len(files) != 1 or (files[0].parent not in (folder,*additional_folders) and not missing_recorded)
                 or media_file_position(files[0], mid) != media[mid].index
+                or (missing_recorded and str(files[0]) != record.results[mid].get('detail'))
                 or record.results.get(mid, {}).get('naming_revision') != 3
                 or record.results.get(mid, {}).get('status') not in
                 ('downloaded', 'skipped', 'relocated')):
@@ -653,7 +650,7 @@ def reusable_message_count(item: Message, prior: Message | None,
 
 def recover_interrupted_result(item: Message, folder: Path, partial_root: Path,
                                peer: str, record: ScanRecord,
-                               existing_index: dict[str, list[Path]]) -> None:
+                               existing_index: dict[str, list[Path]],*,additional_folders=()) -> None:
     """浏览器关闭后结果未登记时，以完整分片日志核验已入库文件。"""
     for mid, kind in item.content_types:
         result = record.results.get(mid, {})
@@ -663,7 +660,7 @@ def recover_interrupted_result(item: Message, folder: Path, partial_root: Path,
         found = record.media.get(mid)
         files = existing_index.get(mid, [])
         if (not found or found.source_mid != item.mid or len(files) != 1
-                or files[0].parent != folder
+                or files[0].parent not in (folder,*additional_folders)
                 or media_file_position(files[0], mid) != found.index):
             continue
         path = files[0]
@@ -726,7 +723,7 @@ def newest_first_media(item: Message, media: list[FoundMedia]) -> list[FoundMedi
 def relocate_completed_message(item: Message, prior: Message | None,
                                media: dict[str, FoundMedia], folder: Path,
                                record: ScanRecord,
-                               existing_index: dict[str, list[Path]]) -> set[Path]:
+                               existing_index: dict[str, list[Path]],*,storage_roots=()) -> set[Path]:
     """编组位置变化但附件身份已记录时，只移动唯一的已完成文件。"""
     if prior != item or not item.content_types:
         return set()
@@ -748,6 +745,15 @@ def relocate_completed_message(item: Message, prior: Message | None,
         source = files[0]
         target = folder / source.name
         if source != target:
+            if any(source.is_relative_to(base) and not target.is_relative_to(base)
+                   for base in storage_roots):
+                return set()  # 跨根转移只交正式单向发布，消息复用不搬运根之间的成员。
+            require_forward_storage_move(source,target)
+            if not source.exists():
+                detail(f'快速模式保留缺失附件的旧完成记录，未移动同消息成员：m{mid}')
+                return set()
+            if not source.is_file():
+                raise LocalDataError(f'已完成附件的登记来源不是文件，未移动同消息成员：m{mid}')
             if target.exists():
                 return set()
             moves.append((mid, source, target))
@@ -755,7 +761,12 @@ def relocate_completed_message(item: Message, prior: Message | None,
     if moves:
         folder.mkdir(parents=True, exist_ok=True)
     for mid, source, target in moves:
-        source.rename(target)
+        try:
+            require_forward_storage_move(source,target)
+            source.rename(target)
+        except OSError as error:
+            raise LocalDataError(f'移动已完成附件时路径、权限或占用发生变化：m{mid}；'
+                                 '已停止，保留当前文件和记录，请检查后再运行') from error
         existing_index[mid] = [target]
         record.record_result(mid, 'relocated', detail=str(target),
                              naming_revision=record.results.get(mid, {}).get('naming_revision'))
@@ -846,6 +857,7 @@ def staged_batch_complete(batch: list[Message], record: ScanRecord,
     expected = {mid for item in batch for mid, kind in item.content_types if kind in DOWNLOADABLE}
     if any(len(index.get(mid, [])) != 1 or mid not in record.results or
            record.results[mid]['status'] == 'failed' or
+           not index[mid][0].is_file() or
            (mid in record.media and record.media[mid].expected_size and
             index[mid][0].stat().st_size != record.media[mid].expected_size)
            for mid in expected):
@@ -862,13 +874,10 @@ def publish_ready_staged_groups(root: Path, staging_root: Path, record: ScanReco
     links = linked_group_names(record)
     known_text_media = set(record.media)
     if trust_completed:
-        index = recorded_media_index((staging_root,), record)
-        dependency_index = recorded_media_index((root, staging_root), record)
+        index = recorded_media_index((root,staging_root), record)
     else:
-        index = existing_media_index(staging_root, known_text_media=known_text_media)
-        dependency_index = existing_media_index(root, known_text_media=known_text_media)
-        for mid, files in index.items():
-            dependency_index.setdefault(mid, []).extend(files)
+        index = existing_media_index(root,staging_root,known_text_media=known_text_media)
+    dependency_index=index
     published = 0
     for position, (anchor, batch) in enumerate(grouped(record.ordered_messages())):
         if position == 0 and not record.history_complete:
@@ -889,8 +898,8 @@ def publish_ready_staged_groups(root: Path, staging_root: Path, record: ScanReco
                        (not prior_root and (output_parent / group_folder(anchor)).is_dir()) or
                        (not prior_staging and (staging_parent / group_folder(anchor)).is_dir())))
         if changed:
-            index = (recorded_media_index((staging_root,), record) if trust_completed else
-                     existing_media_index(staging_root, known_text_media=known_text_media))
+            index = (recorded_media_index((root,staging_root), record) if trust_completed else
+                     existing_media_index(root,staging_root,known_text_media=known_text_media))
         name = group_folder(anchor) if anchor else '未归组'
         pending = staging_parent / name
         if not has_group_files(pending):
@@ -899,12 +908,15 @@ def publish_ready_staged_groups(root: Path, staging_root: Path, record: ScanReco
             continue
         prepare_group_folder(staging_parent, anchor, create=True)
         target = output_parent / name
-        if has_group_files(target):
-            raise RuntimeError(f'编组发布目标已存在：{target}')
         target.parent.mkdir(parents=True, exist_ok=True)
         ensure_publish_association(target, pending, record, links)
-        move_files_only(pending, target)
+        paths=load_paths()
+        archive_root=paths['output'].parent/'~archive' if root.is_relative_to(paths['output']) else root.parent/'~archive'
+        merge_staged_group(pending,target,record,index,archive_root)
         _record_moved_paths(record, pending, target)
+        index=(recorded_media_index((root,staging_root),record) if trust_completed else
+               existing_media_index(root,staging_root,known_text_media=known_text_media))
+        dependency_index=index
         archive_empty_relocated_folders(root, {pending})
         published += 1
         detail(f'编组文件已核对并移入成品目录：{name}')
@@ -1485,7 +1497,7 @@ async def fetch_resume_part(page: Page, source: dict, offset: int, limit: int) -
     pending.add_done_callback(_consume_finished_part)
     data, error = await asyncio.shield(pending)
     if error is not None:
-        remote = re.search(r'TELEGG_REMOTE_FILE_ERROR:(5\d\d):([A-Z0-9_]+)', str(error))
+        remote = re.search(r'TELEGG_REMOTE_FILE_ERROR:(400|5\d\d):([A-Z0-9_]+)', str(error))
         if remote:
             raise RemoteFileError(int(remote[1]), remote[2]) from error
         raise error
@@ -1544,7 +1556,8 @@ async def _fetch_resume_part(page: Page, source: dict, offset: int, limit: int) 
                     throw new Error('Telegram 未返回普通照片分片');
                 bytes = part.bytes;
             } catch (error) {
-                if (Number(error?.code) >= 500 && Number(error?.code) < 600)
+                if ((Number(error?.code) >= 500 && Number(error?.code) < 600) ||
+                    (Number(error?.code) === 400 && /^FILE_REFERENCE_(EXPIRED|INVALID|EMPTY)$/.test(error?.type || '')))
                     throw new Error(`TELEGG_REMOTE_FILE_ERROR:${error.code}:${/^[A-Z0-9_]+$/.test(error.type || '') ? error.type : 'UNKNOWN'}`);
                 directError = String(error);
                 const blob = await timeout(window.appDownloadManager.managers.apiFileManager.downloadMedia({
@@ -1585,7 +1598,8 @@ async def _fetch_resume_part(page: Page, source: dict, offset: int, limit: int) 
                 {dcId: media.dc_id, fileDownload: true, floodMaxTimeout: 10,
                  noRetry: true, noErrorBox: true}));
         } catch (error) {
-            if (Number(error?.code) >= 500 && Number(error?.code) < 600)
+            if ((Number(error?.code) >= 500 && Number(error?.code) < 600) ||
+                (Number(error?.code) === 400 && /^FILE_REFERENCE_(EXPIRED|INVALID|EMPTY)$/.test(error?.type || '')))
                 throw new Error(`TELEGG_REMOTE_FILE_ERROR:${error.code}:${/^[A-Z0-9_]+$/.test(error.type || '') ? error.type : 'UNKNOWN'}`);
             directError = String(error);
             part = await timeout(window.appDownloadManager.managers.apiFileManager.requestFilePart({
@@ -1672,6 +1686,8 @@ async def save_one(page: Page, target, task: MediaTask,
             if path != moved:
                 if moved.exists():
                     raise RuntimeError(f'迁移目标已存在，未覆盖：{moved}')
+                roots=(task.published_root,task.staging_root) if task.published_root and task.staging_root else None
+                require_forward_storage_move(path,moved,roots)
                 task.folder.mkdir(parents=True, exist_ok=True)
                 old_folder = path.parent
                 path.rename(moved)
@@ -1697,6 +1713,8 @@ async def save_one(page: Page, target, task: MediaTask,
     elif size_changed:
         raise RuntimeError(f'附件大小变化但未找到旧文件：m{task.media_mid}')
     final = canonical
+    if version and task.published_root and task.staging_root and final.is_relative_to(task.published_root):
+        final=task.staging_root/final.relative_to(task.published_root)
     if version:
         final = numbered_media_path(final, version)
     if final.suffix.lower() == '.txt' and final != canonical:
@@ -1864,22 +1882,40 @@ def is_transport_timeout(error: Exception) -> bool:
             and '分片偏移' in detail and '连续失败' in detail and 'timeout' in detail)
 
 
+def media_recovery_reason(error: Exception) -> str | None:
+    """只恢复明确的传输/引用错误；本地身份、大小及哈希异常始终拒绝。"""
+    if isinstance(error, LocalDataError):
+        return None
+    if isinstance(error, RemoteFileError):
+        if 500 <= error.code < 600:
+            return '服务器文件错误'
+        if error.code == 400 and error.error_type in {
+                'FILE_REFERENCE_EXPIRED', 'FILE_REFERENCE_INVALID', 'FILE_REFERENCE_EMPTY'}:
+            return '文件引用失效'
+    if is_transport_timeout(error):
+        return '下载连接超时'
+    if type(error).__name__ == 'TargetClosedError':
+        return '下载页面关闭'
+    return None
+
+
 async def save_media_with_recovery(scan_page: Page, download_page: Page, url: str,
                                    task: MediaTask, existing_index: dict[str, list[Path]],
                                    *, exact_verify: bool = False,
                                    server_mode: bool = False
                                    ) -> tuple[str, Path | None, Page]:
-    """连接持续超时时重建下载页；同一分片由 PartialFile 核验后续传。"""
+    """明确远端或传输错误最多重建一次下载页，并重新核对原媒体身份后续传。"""
     try:
         operation = save_media_server if server_mode else save_media
         state, old_folder = await operation(download_page, url, task, existing_index,
                                             exact_verify=exact_verify)
         return state, old_folder, download_page
     except Exception as error:
-        if not is_transport_timeout(error):
+        reason = media_recovery_reason(error)
+        if reason is None or scan_page.is_closed():
             raise
-        print('  下载连接暂时中断，正在恢复后继续', flush=True)
-        detail(f'下载连接超时，重建页面后续传 m{task.media_mid}')
+        print(f'  [恢复] {reason}，重新连接并核对附件后重试一次', flush=True)
+        detail(f'MEDIA_RECOVERY_BEGIN mid={task.media_mid} reason={reason}')
         replacement = None
         try:
             replacement = await scan_page.context.new_page()
@@ -1891,9 +1927,12 @@ async def save_media_with_recovery(scan_page: Page, download_page: Page, url: st
             raise DownloadTransportUnavailable('下载页面重建失败；保留分片并停止本轮，'
                                                '待连接恢复后重跑 BAT 续传') from recovery_error
         try:
-            state, old_folder = await operation(replacement, url, task, existing_index,
-                                                exact_verify=exact_verify)
+            # 5xx/引用错误后直接重取服务器元数据，不能继续沿用旧 DOM 缓存引用。
+            retry_operation = save_media_server if isinstance(error, RemoteFileError) else operation
+            state, old_folder = await retry_operation(replacement, url, task, existing_index,
+                                                      exact_verify=exact_verify)
         except Exception as retry_error:
+            detail(f'MEDIA_RECOVERY_FAILED mid={task.media_mid} type={type(retry_error).__name__}')
             with suppress(Exception):
                 await replacement.close()
             if is_transport_timeout(retry_error):
@@ -1903,6 +1942,7 @@ async def save_media_with_recovery(scan_page: Page, download_page: Page, url: st
         if download_page is not scan_page:
             with suppress(Exception):
                 await download_page.close()
+        detail(f'MEDIA_RECOVERY_READY mid={task.media_mid}')
         return state, old_folder, replacement
 
 
@@ -1952,13 +1992,20 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                          dry_run: bool, on_group_open: Callable[[str], None] | None = None,
                          full_scan: bool = False, pause_at_oldest: bool = False,
                          exact_verify: bool = False,
-                         coarse_skip: bool = False, *, reviewed: bool = False) -> tuple[int, int, int, int]:
+                         coarse_skip: bool = False, *, reviewed: bool = False,
+                         issues: IssueCounts | None = None) -> tuple[int, int, int, int]:
     """单页流式处理：完整确认下一组后下载上一组，最多领先一组。"""
     title = await open_group(page, url)
     if on_group_open:
         on_group_open(title)
     root = group_root(output, title, group_id(url))
     record = ScanRecord(SCAN_RECORD_ROOT / f'{group_id(url)}.jsonl')
+    issues = issues if issues is not None else IssueCounts()
+    trusted_content_files = {
+        mid: path for mid, path in record.content_files.items()
+        if record.results.get(mid, {}).get('status') in
+        ('saved_content', 'no_media', 'downloaded', 'skipped', 'relocated')
+    } if coarse_skip and not exact_verify and not full_scan else {}
     paths = load_paths()
     staging_root = ((paths['staging'] if output.resolve() == paths['output'] else
                      output.resolve().parent / f'.{output.resolve().name}.telegg-staging') / root.name)
@@ -1975,10 +2022,7 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
         if coarse_skip:
             return recorded_media_index((root, staging_root), record)
         known_text_media = set(record.media)
-        index = existing_media_index(root, known_text_media=known_text_media)
-        for mid, files in existing_media_index(staging_root, known_text_media=known_text_media).items():
-            index.setdefault(mid, []).extend(files)
-        return index
+        return existing_media_index(root,staging_root,known_text_media=known_text_media)
 
     def index_selected_media(batch, items, contexts):
         """快速模式只盘点本轮选中消息的媒体目录，保留未登记成品的续跑核验。"""
@@ -2120,16 +2164,6 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                          prepare_item_folders(pending, batch))
                 if moved or (not prior_root and has_group_files(published)) or (not prior_staging and has_group_files(pending)):
                     existing_index = current_media_index()
-            if not dry_run and has_group_files(published):
-                expected = {mid for item in batch for mid, _text, _date, has_media in item.parts if has_media}
-                if any(not existing_index.get(mid) for mid in expected):
-                    if has_group_files(pending):
-                        raise RuntimeError(f'编组同时存在于下载中和已完成目录：{batch_name}')
-                    pending.parent.mkdir(parents=True, exist_ok=True)
-                    move_files_only(published, pending)
-                    _record_moved_paths(record, published, pending)
-                    archive_empty_relocated_folders(root, {published})
-                    existing_index = current_media_index()
             return output_parent if has_group_files(published) else staging_parent
 
         work_root = prepare_work_root()
@@ -2138,6 +2172,12 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
         total_files = sum(sum(kind in DOWNLOADABLE for _mid, kind in item.content_types)
                           if item.content_types else item.media_count for item in items)
         done_files = 0
+        last_reported_done = -1
+        def report_group_progress() -> None:
+            nonlocal last_reported_done
+            if last_reported_done != done_files:
+                print(group_line(done_files, total_files), flush=True)
+                last_reported_done = done_files
         current_date = date_label(min(item.timestamp for item in items))
         last_processed_date = current_date
         if not server_mode:
@@ -2146,11 +2186,19 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                   f'{total_files} 个文件', flush=True)
         detail(f'编组 {processed_groups + 1}/{confirmed_groups} 日期 {current_date}')
         if not dry_run and not server_mode:
-            print(group_line(0, total_files), flush=True)
+            report_group_progress()
         anchor = batch[0]
+        manifests_written = set()
+        def ensure_payload_manifests() -> None:
+            for segment in (published, pending):
+                if segment not in manifests_written and has_segment_payload(segment):
+                    save_group_manifest(segment, batch)
+                    manifests_written.add(segment)
         if not dry_run:
-            prepare_group_folder(work_root, anchor, create=True)
-            save_group_manifest(work_root / group_folder(anchor), batch)
+            # 先保留旧清单的拒绝覆盖保护；没有本地内容时不建目录或清单。
+            for segment in (published, pending):
+                save_group_manifest(segment, batch, create=False)
+            ensure_payload_manifests()
         def persist_message_content(item: Message, folder: Path) -> bool:
             validate_types(item.parts, item.content_types)
             for part in item.parts:
@@ -2158,7 +2206,11 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                     continue  # 旧扫描记录仍按原流程续跑。
                 mid = part[0]
                 content_path = save_message_content(paths['scan_records'].parent / 'messages' / root.name, item, part)
-                text_path = save_text_file(folder, part)
+                text_folder=member_storage_folder(folder,mid,existing_index,root,staging_root,
+                                                  content_path=record.content_files.get(mid))
+                text_path = save_text_file(text_folder, part)
+                if text_path:
+                    ensure_payload_manifests()
                 record.record_content_file(mid, text_path or content_path)
                 if dict(item.content_types)[mid] in METADATA_ONLY:
                     record.record_result(mid, 'saved_content', detail=str(content_path))
@@ -2203,13 +2255,20 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             reused_in_message = 0
             for media_number, found in enumerate(media, 1):
                 seen_media.add(found.media_mid)
-                task = MediaTask(item, found.index, found.media_mid, folder, found.expected_size,
+                task_folder=member_storage_folder(folder,found.media_mid,existing_index,root,staging_root)
+                task = MediaTask(item, found.index, found.media_mid, task_folder, found.expected_size,
                                  partial_root, done_files + 1, total_files,
-                                 archive_root=output.resolve().parent / '~archive')
+                                 archive_root=output.resolve().parent / '~archive',
+                                 published_root=root,staging_root=staging_root)
                 try:
-                    state, old_folder, download_page = await save_media_with_recovery(
-                        page, download_page, url, task, existing_index,
-                        exact_verify=exact_verify, server_mode=server_mode)
+                    if (coarse_skip and prior_by_mid.get(item.mid)==item
+                            and completed_source(found.media_mid,record.source_messages.get(found.media_mid,{}),record,existing_index)
+                            and media_file_position(existing_index[found.media_mid][0],found.media_mid)==found.index):
+                        state,old_folder='skipped',None
+                    else:
+                        state, old_folder, download_page = await save_media_with_recovery(
+                            page, download_page, url, task, existing_index,
+                            exact_verify=exact_verify, server_mode=server_mode)
                     if old_folder:
                         relocated_sources.add(old_folder)
                     if state == 'downloaded':
@@ -2236,33 +2295,34 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                         archive_empty_relocated_folders(root, relocated_sources)
                         relocated_sources.clear()
                 except Exception as exc:
-                    failed += 1
+                    failed += issues.add(found.media_mid, attachment=True)
                     if isinstance(exc, LocalDataError):
                         failure(f'消息 m{item.mid} 附件 m{found.media_mid} 本地数据校验失败')
                         raise
                     record.record_result(found.media_mid, 'failed', detail=f'{type(exc).__name__}: {exc}')
                     if isinstance(exc, RemoteFileError):
-                        print(f'  [远端文件错误] m{found.media_mid} · {exc}', flush=True)
+                        print(f'  [远端文件错误] m{found.media_mid} · {exc.code} {exc.error_type}'
+                              ' · 失败记录和断点已保留', flush=True)
                     failure(f'消息 m{item.mid} 附件 m{found.media_mid} 失败')
-                    print(f'  [失败] {media_label(item, found.media_mid, done_files + 1, total_files)} · '
-                          f'详情见 {log_location()}', flush=True)
+                    print(f'  [失败] {media_label(item, found.media_mid, done_files + 1, total_files)}', flush=True)
                     if (page is not None and page.is_closed()) or 'TargetClosedError' in type(exc).__name__:
                         raise RuntimeError('Chrome 页面已关闭；本次停止，重新运行 BAT 可接着处理未完成附件') from exc
                     if isinstance(exc, DownloadTransportUnavailable):
                         raise
                 finally:
+                    ensure_payload_manifests()
                     done_files += 1
                     milestone = (done_files == total_files or done_files == 1 or
                                  done_files * 10 // max(total_files, 1) >
                                  (done_files - 1) * 10 // max(total_files, 1))
                     if milestone and (not server_mode or downloaded > before_downloaded or
                                       reused > before_reused or failed > before_failed):
-                        print(group_line(done_files, total_files), flush=True)
+                        report_group_progress()
             if reused_in_message:
                 detail(f'消息 m{item.mid} 已有附件 {reused_in_message}/{len(media)} 已核对')
             for mid, _text, _timestamp, _has_media in item.parts:
                 if mid not in record.results:
-                    failed += 1
+                    failed += issues.add(mid, attachment=True)
                     record.record_result(mid, 'failed', detail='未匹配到附件处理结果')
                     detail(f'消息 m{mid} 缺少处理结果')
                     print(f'  消息 {message_number}/{len(items)} 处理未完成', flush=True)
@@ -2270,19 +2330,19 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
         def finalize_group() -> None:
             nonlocal existing_index
             if not dry_run:
+                ensure_payload_manifests()
                 expected = {mid for item in batch for mid, _text, _date, has_media in item.parts if has_media}
                 ready = (not pending_reply_target(batch, record, existing_index, root) and
                          selected == {item.mid for item in batch} and
                          failed == before_failed and
                          all(len(existing_index.get(mid, [])) == 1 and
+                             existing_index[mid][0].is_file() and
                              (mid not in record.media or not record.media[mid].expected_size or
                               existing_index[mid][0].stat().st_size == record.media[mid].expected_size)
                              for mid in expected))
                 if ready and has_group_files(pending) and not LINKED_NAME.fullmatch(published.parent.name):
-                    if has_group_files(published):
-                        raise RuntimeError(f'编组发布目标已存在：{published}')
                     published.parent.mkdir(parents=True, exist_ok=True)
-                    move_files_only(pending, published)
+                    merge_staged_group(pending,published,record,existing_index,output.resolve().parent/'~archive')
                     _record_moved_paths(record, pending, published)
                     # 后续相册失败时 finalize_scan 不会执行，不能把来源收尾留到整轮结束。
                     archive_empty_relocated_folders(root, {pending})
@@ -2309,13 +2369,18 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                                             record, existing_index, check_mark=False) is not None:
                         record.mark_group_verified(batch_name, verified_group_signature(batch, current_media))
                 if not server_mode or downloaded > before_downloaded or reused > before_reused or failed > before_failed:
-                    print(f'[本段完成] {current_date} · 新下载 '
+                    report_group_progress()
+                    status = '本段未完成' if failed > before_failed else '本段完成'
+                    print(f'[{status}] {current_date} · 新下载 '
                           f'{downloaded - before_downloaded}，已有 {reused - before_reused}，'
                           f'失败 {failed - before_failed}', flush=True)
 
         for message_number, item in enumerate(items, 1):
             handled.add(item.mid)
             folder = destination(work_root, anchor, batch, item, standalone=contexts.get(item.mid))
+            other_root=staging_root if folder.is_relative_to(root) else root
+            current_root=root if folder.is_relative_to(root) else staging_root
+            alternate=other_root/folder.relative_to(current_root)
             if dry_run:
                 print(f'  消息 {message_number}/{len(items)} · 约 {item.media_count} 个文件', flush=True)
                 detail(f'预览 m{item.mid}: {folder}')
@@ -2327,13 +2392,15 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
                     prior_media[item.mid] = bootstrapped
                     prior_by_mid.setdefault(item.mid, item)
                 recover_interrupted_result(item, folder, partial_root, group_id(url),
-                                           record, existing_index)
+                                           record, existing_index,additional_folders=(alternate,))
                 relocated_sources.update(relocate_completed_message(
                     item, prior_by_mid.get(item.mid), prior_media.get(item.mid, {}),
-                    folder, record, existing_index))
+                    folder, record, existing_index,storage_roots=(root,staging_root)))
+                ensure_payload_manifests()
                 count = reusable_message_count(item, prior_by_mid.get(item.mid),
                                                prior_media.get(item.mid, {}), folder,
-                                               record, existing_index)
+                                               record, existing_index, trust_missing=True,
+                                               additional_folders=(alternate,))
                 if count is not None:
                     reused += count
                     done_files += count
@@ -2348,14 +2415,17 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             except Exception as exc:
                 if page.is_closed() or 'TargetClosedError' in type(exc).__name__:
                     raise RuntimeError('Chrome 页面已关闭；本次停止，重新运行 BAT 可接着处理未完成附件') from exc
-                failed += 1
-                done_files += (sum(kind in DOWNLOADABLE for _mid, kind in item.content_types)
-                               if item.content_types else item.media_count)
-                for mid, _text, _timestamp, _has_media in item.parts:
-                    record.record_result(mid, 'failed', detail=f'附件识别失败：{exc}')
-                failure(f'消息 m{item.mid} 附件识别失败')
-                print(f'  消息 {message_number}/{len(items)}：附件识别失败，详情见 {log_location()}', flush=True)
-                print(group_line(done_files, total_files), flush=True)
+                types = dict(item.content_types)
+                failure_parts = item.parts or ((item.mid, item.text, item.timestamp, bool(item.media_count)),)
+                file_ids = {mid for mid, _text, _stamp, has_media in failure_parts
+                            if types.get(mid) in DOWNLOADABLE or (not types and has_media)}
+                done_files += len(file_ids)
+                for mid, _text, _timestamp, _has_media in failure_parts:
+                    failed += issues.add(mid, attachment=mid in file_ids)
+                    record.record_result(mid, 'failed', detail=f'内容保存或附件识别失败：{exc}')
+                failure(f'消息 m{item.mid} 内容保存或附件识别失败')
+                print(f'  消息 {message_number}/{len(items)}：内容保存或附件识别失败，详情见 {log_location()}', flush=True)
+                report_group_progress()
                 continue
             await process_message_media(item, folder, media, message_number)
         finalize_group()
@@ -2443,19 +2513,20 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             relocated_sources.update(getattr(record, 'relocated_folders', set()))
             archive_empty_relocated_folders(root, relocated_sources, staging_root)
             selected_parts = [part for item in scanned_desc if item.mid in wanted for part in item.parts]
-            missing = [mid for mid, text, _date, has_media in selected_parts
-                       if mid not in record.source_messages or
-                       (mid not in record.results and (text or has_media)) or
-                       (mid in record.source_messages and
-                        record.source_messages[mid].get('content_type') not in (None, 'unclassified') and
-                        (mid not in record.content_files or
-                         not Path(record.content_files[mid]).is_file()))]
+            missing = incomplete_messages(selected_parts, record, trusted_content_files)
+            missing = {mid: reason for mid, reason in missing.items() if mid not in issues.seen}
             if missing:
-                failed += len(missing)
-                detail('缺少扫描或处理记录：' + ', '.join('m' + mid for mid in missing[:10]))
-                print(f'[核验] {len(missing)} 条消息处理未完成，详情见 {log_location()}', flush=True)
+                failed += sum(issues.add(mid, attachment=False) for mid in missing)
+                for mid, reason in missing.items():
+                    detail(f'消息核验未完成 mid={mid} reason={reason}')
+                print(f'[消息核验未完成] {len(missing)} 条（单列，不计为附件失败）', flush=True)
+                for mid, reason in list(missing.items())[:8]:
+                    print(f'  m{mid} · {reason}', flush=True)
+                print(f'  详情见 {log_location()}', flush=True)
             else:
-                print(f'[核验] 已选 {len(selected_parts)} 条消息均已处理', flush=True)
+                label = '快速核对' if coarse_skip and not exact_verify else '核验'
+                suffix = '；既有完成内容沿用记录' if coarse_skip and not exact_verify else ''
+                print(f'[{label}] 已选 {len(selected_parts)} 条消息均有处理记录{suffix}', flush=True)
 
     await finalize_scan()
     if last_processed_date:

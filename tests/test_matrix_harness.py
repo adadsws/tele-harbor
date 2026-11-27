@@ -151,6 +151,23 @@ class MatrixHarnessTests(unittest.TestCase):
         self.assertEqual(record.results['42'], result)
         self.assertFalse(missing.parent.exists())
 
+    def test_recorded_album_sample_has_a_real_history_boundary(self):
+        # 最新远端资源超过预算时，可选完整历史相册，但仍以真实原消息边界运行。
+        root = Path(__file__).resolve().parents[1] / '~temp/tests' / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        path = root / 'neutral.bin'
+        path.write_bytes(b'x' * (4 * 1024 * 1024))
+        item = SimpleNamespace(mid='42', album_id='900', content_types=(('42', 'video'),),
+                               parts=(('42', '', 1, True),))
+        record = SimpleNamespace(results={'42': {'status': 'downloaded', 'detail': str(path)}},
+                                 path=root / 'scan.jsonl', standalone_contexts={})
+        with patch('matrix_harness.runner.assert_live_test_allowed'):
+            info = sample_batch(record, SimpleNamespace(identity='-1'), 1, [item], 8, 'recorded')
+            self.assertIsNone(sample_batch(record, SimpleNamespace(identity='-1'),
+                                           1, [item], 8, 'standalone'))
+        self.assertEqual((info['upper'], info['limit'], info['target']), (42, 1, '42'))
+        self.assertEqual(info['contexts'], {})
+
     def test_catalog_selection_is_explicit_and_unique(self):
         self.assertEqual(len(CASES), len({c.id for c in CASES}))
         self.assertEqual([c.id for c in select(['D04'])], ['D04'])

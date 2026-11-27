@@ -170,9 +170,7 @@ def reconcile_link_manifests(root: Path, record: ScanRecord, links: dict[str, st
             parent = root / parent_name
             if not parent.is_dir():
                 continue
-            if any(not all(has_group_files(parent / anchor_folders[by_source[mid]])
-                           for mid in (source, target)) for source, target in pairs):
-                continue
+            # 已发布成员不再回退；清单保留已知引用，文件是否齐全由发布条件另行核对。
             content = (json.dumps({'replies': [
                 {'source_message_id': source, 'target_message_id': target}
                 for source, target in pairs]}, ensure_ascii=False, indent=2) + '\n').encode('utf-8')

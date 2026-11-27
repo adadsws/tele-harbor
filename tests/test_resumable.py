@@ -26,7 +26,7 @@ class ResumeTests(unittest.TestCase):
         with self.assertRaises(RemoteFileError):
             asyncio.run(download_parts(partial, unavailable))
         self.assertTrue(calls)
-        self.assertLessEqual(calls.count(0), 3)
+        self.assertEqual(calls, [0])
         self.assertEqual(partial.offset, 0)
 
         async def recovered(offset, limit):
