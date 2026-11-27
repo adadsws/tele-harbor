@@ -4,11 +4,9 @@
 
 Download files and text from Telegram groups on Windows and organize them by conversation structure.
 
-The console separates attachment failures, unfinished message checks and other errors. Fast mode trusts existing completion records without rebuilding empty folders or manifest-only shells; see [Download and resume](docs/guides/DOWNLOADS_EN.md).
-
 ## Result preview
 
-Fictional example; manifests and other supporting files are omitted:
+Fictional example:
 
 ```text
 Travel photos [-1000000001]/
@@ -21,8 +19,6 @@ Travel photos [-1000000001]/
         └── 2026-11-18-g7001后/
             └── 2026-11-18-m110_This photo looks great.txt
 ```
-
-Album attachments stay together; replies keep their own folders within the same linked group. Folders without reply links sit directly under the Telegram group.
 
 Legend:
 
@@ -39,17 +35,9 @@ Legend:
 ## Get started
 
 1. Install Python 3.11 or later and Google Chrome.
-2. Copy the [example configuration](config/config.example.json) to `config/config.local.json`. Defaults use project-local `downloaded` and grouped `downloading` directories; change the locations if needed.
+2. Copy the [example configuration](config/config.example.json) to `config/config.local.json`.
 3. Double-click `download.bat` and sign in to Telegram in Chrome.
 4. Use the numbered menu to add groups, then select one group or all groups to download.
-
-Only one download window can use a sign-in profile at a time. If the profile is unavailable, close the earlier download window and its Chrome before retrying.
-
-Startup shows the current preparation step and waiting time. After a transfer ends, wait for file verification to finish.
-
-Temporary server errors trigger one automatic reconnection. Persistent failures keep their partial downloads and unfinished status; see [Download and resume](docs/guides/DOWNLOADS_EN.md).
-
-Files already in `downloaded` stay there when other members are missing or fail. Missing attachments download into staging and merge forward only after verification, without overwriting existing files.
 
 Choose the guide you need:
 
@@ -60,5 +48,3 @@ Choose the guide you need:
 - [Choose modes and review files](docs/guides/MODES_EN.md): choose a mode and handle missing files and extras.
 
 Keep local configuration, sign-in data and downloads on your own computer; do not upload them.
-
-[More options and older layouts](docs/AGENT_CONTEXT.md#english-command-line-usage)
