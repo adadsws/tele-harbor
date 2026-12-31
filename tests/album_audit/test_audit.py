@@ -1,6 +1,7 @@
 """相册审计反例：跨根/改名不误报丢失、重复和错位不遗漏、不读取归档。"""
 import io
 import json
+import os
 import shutil
 import unittest
 import uuid
@@ -95,7 +96,11 @@ class AlbumAuditTests(unittest.TestCase):
 
     def test_modified_media_fails_hash_without_being_counted_as_missing(self):
         base,root,paths,config,record,folders,moved=self.fixture()
-        moved.write_bytes(b'edit');before=sha(moved)
+        previous=moved.stat()
+        moved.write_bytes(b'edit')
+        # 快照缓存本来就信任相同状态；明确制造时间变化，避免 Windows 连续写入同一时间刻度。
+        os.utime(moved,ns=(previous.st_atime_ns,previous.st_mtime_ns+100_000_000))
+        before=sha(moved)
         summary=self.run_audit(root,paths,config)
         self.assertEqual(summary['issues']['sha_mismatch'],1)
         self.assertEqual(summary['issues'].get('completed_original_missing',0),0)

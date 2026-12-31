@@ -23,7 +23,7 @@ from .group_menu import GROUPS_FILE, MODE_LABELS, choose_groups, load_groups, sa
 from .extra_files import check_extra_files, loose_storage_files, storage_groups
 from .layout_migration import migrate_group_layout
 from .layout import group_id
-from .local_config import checked_path, load_paths
+from .local_config import checked_path, load_paths, load_proxy, checked_proxy
 from .storage_review import inspect_group, finish_review
 from .run_status import IssueCounts, summary_lines
 
@@ -47,6 +47,10 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--dry-run', action='store_true', help='只扫描并显示目录计划')
     parser.add_argument('--check-extra-files', action='store_true',
                         help='检查已下载缺失和额外文件，不下载新内容；结束后统一询问是否补齐/归档')
+    parser.add_argument('--repair-downloading', action='store_true',
+                        help='核对下载遗漏、修复失效路径并补发布完整暂存编组；--dry-run 只预览，不启动 Chrome')
+    parser.add_argument('--install-recovered', type=Path,
+                        help='从已验收隔离清单安装当前 failed 附件；不处理已完成/已移动文件，可加 --dry-run')
     parser.add_argument('--migrate-standalone-layout', action='store_true',
                         help='给已有无 group 消息增加前一相册定位层；可配 --dry-run 先预览')
     parser.add_argument('--layout-plan', type=Path, help='按此前预览清单执行单群布局迁移')
@@ -58,6 +62,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                         help='已有文件校验：fast 按消息编组标记快速跳过（默认），exact 逐文件重新计算 SHA-256')
     parser.add_argument('--debug-window', choices=('hidden', 'visible'), default='visible',
                         help='调试窗口：hidden 无可见 Chrome 窗口，visible 有可见窗口（正常 BAT 默认）')
+    parser.add_argument('--proxy', type=checked_proxy, default=load_proxy(),
+                        help='Chrome 本次使用的 HTTP/SOCKS5 代理；默认读取本机配置的可选 proxy')
     parser.add_argument('--login-only', action='store_true', help='只打开 Chrome 供首次登录')
     parser.add_argument('--pause-at-oldest', action='store_true', help=argparse.SUPPRESS)
     return parser.parse_args(argv)
@@ -94,6 +100,36 @@ async def run(argv: list[str] | None = None) -> int:
             args.groups = [item.url for item in load_groups()]
     for url in args.groups:
         group_id(url)
+    if getattr(args, 'install_recovered', None):
+        if (args.limit is not None or args.audit_messages is not None or args.full_scan or args.login_only
+                or migrating or getattr(args, 'check_extra_files', False) or getattr(args, 'repair_downloading', False)):
+            raise ValueError('--install-recovered 不可与下载、检查或布局迁移任务混用')
+        from .failed_recovery import install_recovered
+        paths = load_paths()
+        if args.output != paths['output']:
+            raise ValueError('失败恢复只使用原本机业务根，不接受 --output 改写')
+        report_path, report = await asyncio.to_thread(install_recovered, paths, args.install_recovered,
+            apply=not args.dry_run, peers=[group_id(url) for url in args.groups] or None)
+        print(f'[失败恢复] 核对 {len(report["jobs"])}，保护跳过 {len(report["skipped"])}，错误 {len(report["errors"])}', flush=True)
+        print(f'[恢复报告] {report_path}', flush=True)
+        return int(bool(report['errors']))
+    if getattr(args, 'repair_downloading', False):
+        if (args.limit is not None or args.audit_messages is not None or args.full_scan or
+                args.login_only or migrating or getattr(args, 'check_extra_files', False)):
+            raise ValueError('--repair-downloading 仅可与群链接、--output、--dry-run、--verify 和窗口参数同用')
+        from .download_repair import repair_downloads
+        paths = load_paths()
+        paths.update(output=args.output, staging=extra_storage_paths(args.output)[0],
+                     partials=extra_storage_paths(args.output)[1])
+        report_path, report = await asyncio.to_thread(repair_downloads, paths,
+            [group_id(url) for url in args.groups] or None, apply=not args.dry_run, exact=args.verify == 'exact')
+        updates = sum(group.get('path_updates_applied', 0) for group in report['groups'])
+        repairable = sum(sum(row['outcome'] == 'repairable' for row in group.get('path_repairs', []))
+                         for group in report['groups'])
+        print(f'[路径核对] 可修复 {repairable} 条，已更新 {updates} 条', flush=True)
+        print(f'[暂存修复] {json.dumps(report["counts"], ensure_ascii=False)}', flush=True)
+        print(f'[盘点报告] {report_path}', flush=True)
+        return int(bool(report['errors'] or report['counts'].get('error')))
     hidden = getattr(args, 'debug_window', 'visible') == 'hidden'
     if args.login_only and hidden:
         raise ValueError('首次登录需要 --debug-window visible；无可见窗口模式不能交互登录')
@@ -104,6 +140,7 @@ async def run(argv: list[str] | None = None) -> int:
         context = await startup_step('启动 Chrome', playwright.chromium.launch_persistent_context(
             user_data_dir=str(profile), channel='chrome', headless=hidden,
             accept_downloads=True, viewport=None,
+            **({'proxy': {'server': args.proxy}} if getattr(args, 'proxy', None) else {}),
         ))
         page = context.pages[0] if context.pages else await context.new_page()
         failures = total_messages = total_downloaded = total_existing = total_extra = 0

@@ -30,4 +30,25 @@ Skipping completed content does not rebuild empty folders or directories contain
 
 Published files never move back to staging because a group member fails or a reply target is missing. A group may temporarily span both roots. Missing attachments stay in staging until the group is ready to merge forward. Identical generated helper copies may be archived recoverably; real filename conflicts still stop without overwriting either file.
 
+## Audit omissions and publish staging
+
+To restore current failures only, preview a fully verified isolated recovery receipt with `download.bat --install-recovered <results.json> --dry-run`, then omit `--dry-run` to install. This command does not launch Chrome or read completed media. Only attachments still marked failed can be installed; completed, skipped or user-moved completed items are protected. It verifies committed chunks, identity, size and SHA-256, installs into the original staging layout and appends that one result. It does not reorganize groups, reconcile completed paths or download new messages.
+
+Preview before applying:
+
+```bat
+download.bat --repair-downloading --dry-run
+download.bat --repair-downloading
+```
+
+This local maintenance command does not open Chrome or download new messages. By default it covers scan records and actual storage groups, including groups removed from configuration; pass group URLs to narrow it. Reports under configured `test_artifacts/download-repair/` separate unprocessed sources, failures, missing recorded paths, unsupported content, invalid partial headers, loose files and staging blockers. Local inventory does not prove the server history has no omissions.
+
+Stale paths require a unique same-name file with matching identity, size and completion evidence. The default can reuse an unchanged identity/size/mtime snapshot. `--verify exact` rereads committed chunks and SHA-256 for stale paths; changed file state requires rereading even in the default mode. Text must match the scan bytes. Preview leaves business state unchanged. Apply backs up the scan and appends path updates without changing success/failure states or moving published files back.
+
+Publication rereads committed chunks, size and SHA-256 for every member and checks content, segment manifests and the reply component. Incomplete groups, uncertain boundaries, extra files and conflicts remain in place. Files merge forward without overwriting; interrupted multi-file moves do not promise transaction rollback. A later run can reconcile files moved before their result paths were committed.
+
+All segments in a reply component are verified before any segment moves. A corrupt later member keeps the entire component in place while existing published files remain where they are. Each segment is checked again immediately before moving to catch changes after the component check.
+
+Normal download recovery also handles complete files whose result was never committed, without depending on one browser error string. Polls, contacts, locations, plain link previews, dice state, giveaways and giveaway results are saved as metadata and do not require file attachments. Games, invoices, stories, embedded-media previews and unknown constructors still fail explicitly rather than claiming complete preservation. Dice animation assets are not downloaded as message attachments.
+
 [Back to project README](../../README_EN.md)

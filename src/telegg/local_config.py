@@ -2,8 +2,29 @@
 
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CONFIG_FILE = Path(__file__).resolve().parents[2] / 'config' / 'config.local.json'
+
+
+def checked_proxy(value: str) -> str:
+    """明确配置浏览器代理，不修改 Windows 的系统代理。"""
+    try:
+        url = urlsplit(value)
+        valid = (url.scheme in {'http', 'https', 'socks5'} and url.hostname and url.port
+                 and not url.username and not url.password and url.path in ('', '/')
+                 and not url.query and not url.fragment)
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise ValueError('代理地址须为 http://主机:端口、https://主机:端口 或 socks5://主机:端口')
+    return value.rstrip('/')
+
+
+def load_proxy() -> str | None:
+    config = json.loads(CONFIG_FILE.read_text(encoding='utf-8-sig'))
+    value = config.get('proxy')
+    return checked_proxy(value) if value is not None else None
 
 
 def load_paths() -> dict[str, Path]:

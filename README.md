@@ -43,7 +43,7 @@
 
 - [安装与登录](docs/guides/SETUP.md)：首次准备与启动。
 - [群组管理](docs/guides/GROUPS.md)：获取群号、添加和移除群组。
-- [下载与续跑](docs/guides/DOWNLOADS.md)：开始任务、查看保存位置、中断后继续。
+- [下载与续跑](docs/guides/DOWNLOADS.md)：开始任务、续跑、恢复失败项、遗漏盘点和暂存补发布。
 - [数据与文件管理](docs/guides/DATA.md)：数据关系、移动和添加文件。
 - [模式选择与检查](docs/guides/MODES.md)：三种模式及缺失、多余文件的处理。
 

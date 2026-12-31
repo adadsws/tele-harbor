@@ -43,7 +43,7 @@ Choose the guide you need:
 
 - [Install and sign in](docs/guides/SETUP_EN.md): prepare and start the program.
 - [Manage groups](docs/guides/GROUPS_EN.md): get IDs, add and remove groups.
-- [Download and resume](docs/guides/DOWNLOADS_EN.md): start tasks, find files and continue later.
+- [Download and resume](docs/guides/DOWNLOADS_EN.md): start tasks, resume, restore failures, audit omissions and publish staging groups.
 - [Data and file management](docs/guides/DATA_EN.md): understand records, move and add files.
 - [Choose modes and review files](docs/guides/MODES_EN.md): choose a mode and handle missing files and extras.
 

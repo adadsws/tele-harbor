@@ -3,6 +3,7 @@
 import asyncio
 import io
 import unittest
+from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -11,9 +12,42 @@ from telegg.__main__ import run, main, report_group_error, profile_lock_error
 from telegg.browser import DownloadTransportUnavailable
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 from telegg.browser import cached_group_names
+from telegg import local_config
+import tempfile
+import json
 
 
 class CliTests(unittest.TestCase):
+    def test_proxy_config_is_optional_validated_and_does_not_change_system_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / 'config.json'
+            with patch.object(local_config, 'CONFIG_FILE', file):
+                file.write_text('{}', encoding='utf-8')
+                self.assertIsNone(local_config.load_proxy())
+                for proxy in ('http://127.0.0.1:10808', 'socks5://127.0.0.1:10808'):
+                    file.write_text(json.dumps({'proxy': proxy}), encoding='utf-8')
+                    self.assertEqual(local_config.load_proxy(), proxy)
+                for proxy in ('', 'ftp://127.0.0.1:10808', 'http://localhost', 'http://localhost:bad',
+                              'http://localhost:10808/path', 'http://user:secret@localhost:10808'):
+                    with self.subTest(proxy=proxy), self.assertRaises(ValueError):
+                        local_config.checked_proxy(proxy)
+
+    def test_repair_preview_does_not_start_chrome(self):
+        args = SimpleNamespace(limit=None, audit_messages=None, full_scan=False, dry_run=True,
+            rebuild_local=False, pause_at_oldest=False, check_extra_files=False,
+            migrate_standalone_layout=False, layout_plan=None, groups=[], repair_downloading=True,
+            login_only=False, output=Path('fixture-output'), verify='fast', debug_window='hidden')
+        paths = dict(output=args.output, staging=Path('fixture-staging'), partials=Path('fixture-partials'))
+        report = dict(counts={}, groups=[], errors=[])
+        with (patch('telegg.__main__.arguments', return_value=args),
+              patch('telegg.__main__.load_paths', return_value=paths),
+              patch('telegg.__main__.async_playwright') as launch,
+              patch('telegg.download_repair.repair_downloads', return_value=(Path('report.json'), report)) as repair,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(asyncio.run(run([])), 0)
+        launch.assert_not_called()
+        self.assertFalse(repair.call_args.kwargs['apply'])
+
     def test_cached_names_are_filtered_to_known_groups_and_never_navigate(self):
         page = AsyncMock()
         page.evaluate.return_value = {'-1': ' fixture ', '-2': '', '-3': None, '-9': 'unrequested'}

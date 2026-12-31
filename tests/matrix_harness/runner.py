@@ -8,7 +8,7 @@ from pathlib import Path
 
 from telegg.content_types import DOWNLOADABLE
 from telegg.group_menu import parse_groups
-from telegg.local_config import CONFIG_FILE, load_paths
+from telegg.local_config import CONFIG_FILE, load_paths, checked_proxy
 from telegg.scan_record import ScanRecord
 from telegg.layout import grouped
 from live_test_policy import assert_live_test_allowed
@@ -85,7 +85,7 @@ def sample_batch(r, group, number, batch, max_mib, sample_kind):
     return info
 
 def run_case(case, mode, suite, runtime, profile, baseline, info, references, label=None, reuse=None,
-             debug_window='hidden'):
+             debug_window='hidden', proxy=None):
     work = reuse or suite / 'cases' / (label or f'{case.id}-{mode}')
     if reuse is None:
         work.mkdir(parents=True)
@@ -103,7 +103,7 @@ def run_case(case, mode, suite, runtime, profile, baseline, info, references, la
     log = suite / 'logs' / ((label or f'{case.id}-{mode}') + '.txt')
     write_json(log.with_suffix('.before.json'), before)
     result = run_bat(runtime, log, info['peer'], mode, set(references), debug_window=debug_window,
-                     limit=info.get('limit', 1))
+                     limit=info.get('limit', 1), extra_args=['--proxy', proxy] if proxy else ())
     result = validate(case, mode, work, info['peer'], references, result, before,
                       layers=info['layers'], contexts=info['contexts'])
     result['fixture'] = fact
@@ -119,7 +119,7 @@ def save_result(suite, results, value, version):
         ensure_ascii=False), flush=True)
 
 
-def switches(suite, runtime, profile, baseline, info, references, results, version, debug_window):
+def switches(suite, runtime, profile, baseline, info, references, results, version, debug_window, proxy=None):
     catalog = {c.id: c for c in CASES}
     scenarios = [('D04', ('fast', 'exact')), ('D04', ('exact', 'fast')),
                  ('L01', ('fast', 'exact'))]
@@ -134,7 +134,7 @@ def switches(suite, runtime, profile, baseline, info, references, results, versi
         for step, mode in enumerate(modes):
             result, work = run_case(catalog[cid], mode, suite, runtime, profile, baseline,
                 info, references, label=f'R01-{index}-{step}-{len(results)}-{mode}', reuse=work,
-                debug_window=debug_window)
+                debug_window=debug_window, proxy=proxy)
             result['switch_sequence'] = sequence
             # 恢复后的第二模式应完整成功；损坏样本的 exact 仍须拒绝。
             save_result(suite, results, result, version)
@@ -189,7 +189,8 @@ def execute(args, chosen):
             configure(runtime, baseline, profile, info['peer'])
 
             base_run = run_bat(runtime, suite / 'logs/baseline.txt', info['peer'], 'fast', set(references),
-                               debug_window=args.debug_window, limit=info.get('limit', 1))
+                               debug_window=args.debug_window, limit=info.get('limit', 1),
+                               extra_args=['--proxy', args.proxy] if args.proxy else ())
             base_result = validate(fresh, 'fast', baseline, info['peer'], references, base_run, {},
                                    layers=info['layers'], contexts=info['contexts'])
             base_result['fingerprint'] = current
@@ -199,7 +200,7 @@ def execute(args, chosen):
             raise RuntimeError('空白基线没有通过；停止依赖它的场景')
         for case in chosen:
             if case.fixture == 'switch':
-                switches(suite, runtime, profile, baseline, info, references, results, current, args.debug_window)
+                switches(suite, runtime, profile, baseline, info, references, results, current, args.debug_window, args.proxy)
                 continue
             for mode in args.modes:
                 if any(v['case'] == case.id and v['mode'] == mode and not v.get('switch_sequence')
@@ -210,7 +211,7 @@ def execute(args, chosen):
                     value = base_result
                 else:
                     value, _ = run_case(case, mode, suite, runtime, profile, baseline, info, references,
-                                       label=f'{case.id}-{mode}-{len(results)}', debug_window=args.debug_window)
+                                       label=f'{case.id}-{mode}-{len(results)}', debug_window=args.debug_window, proxy=args.proxy)
                 save_result(suite, results, value, current)
     finally:
         after = protected_state(roots, hash_paths)
@@ -243,6 +244,7 @@ def main(argv=None):
                         help='standalone/recorded 选完整历史头像段；recorded 也允许纯相册，'
                              '仅在隔离运行副本控制服务器历史起点')
     parser.add_argument('--resume', help='续跑已有隔离批次，同版本已通过项跳过')
+    parser.add_argument('--proxy', type=checked_proxy, help='本批真实 BAT 使用的明确 HTTP/SOCKS5 代理')
     args = parser.parse_args(argv)
     if args.list or not args.run:
         for c in CASES:

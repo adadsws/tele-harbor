@@ -17,4 +17,6 @@ If the sign-in profile is unavailable, close the earlier download window and its
 
 Example paths are relative to the project root: finished files use `downloaded`; staging and partials use `downloading/groups` and `downloading/partials`; sign-in and scan state use `.local/chrome-profile` and `.local/telegram-state/scan-records`; test artifacts use `~temp/tests`. You can change these in the configuration.
 
+If a proxy is required, add `"proxy": "http://127.0.0.1:10808"` to local configuration, or run `download.bat --proxy http://127.0.0.1:10808`. Use the actual local listener address and port. HTTP, HTTPS and SOCKS5 are supported. Omit the setting or use `null` to retain Chrome's default network configuration. This affects only Chrome launched by this program, without changing Windows proxy settings.
+
 [Back to project README](../../README_EN.md)

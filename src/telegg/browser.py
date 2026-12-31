@@ -651,11 +651,11 @@ def reusable_message_count(item: Message, prior: Message | None,
 def recover_interrupted_result(item: Message, folder: Path, partial_root: Path,
                                peer: str, record: ScanRecord,
                                existing_index: dict[str, list[Path]],*,additional_folders=()) -> None:
-    """浏览器关闭后结果未登记时，以完整分片日志核验已入库文件。"""
+    """完整文件领先结果记录时，以提交分片恢复；不依赖某一报错文本。"""
     for mid, kind in item.content_types:
         result = record.results.get(mid, {})
-        if (kind not in DOWNLOADABLE or result.get('status') != 'failed'
-                or 'TargetClosedError' not in result.get('detail', '')):
+        if (kind not in DOWNLOADABLE or result.get('status') in
+                {'downloaded', 'skipped', 'relocated'}):
             continue
         found = record.media.get(mid)
         files = existing_index.get(mid, [])
@@ -681,7 +681,7 @@ def recover_interrupted_result(item: Message, folder: Path, partial_root: Path,
         except (OSError, ValueError, RuntimeError) as exc:
             detail(f'中断结果无法仅凭本机记录恢复 m{mid}: {type(exc).__name__}: {exc}')
             continue
-        record.record_result(mid, 'skipped', detail=str(path))
+        record.record_result(mid, 'skipped', detail=str(path), naming_revision=3)
         detail(f'已用完整分片记录恢复中断结果 m{mid}')
 
 
@@ -848,15 +848,23 @@ def ensure_publish_association(target: Path, pending: Path, record: ScanRecord,
 def staged_batch_complete(batch: list[Message], record: ScanRecord,
                           index: dict[str, list[Path]]) -> bool:
     """同时核对原消息结果、内容文件及附件，供暂存发布使用。"""
+    try:
+        for item in batch:
+            validate_types(item.parts, item.content_types)
+    except RuntimeError:
+        return False
     sources = [part[0] for item in batch for part in item.parts]
-    if any(mid not in record.results or record.results[mid]['status'] == 'failed' or
+    if any(record.results.get(mid, {}).get('status') not in
+           {'downloaded', 'skipped', 'relocated', 'saved_content', 'no_media'} or
            (record.source_messages.get(mid, {}).get('content_type') not in (None, 'unclassified') and
             (mid not in record.content_files or not Path(record.content_files[mid]).is_file()))
            for mid in sources):
         return False
-    expected = {mid for item in batch for mid, kind in item.content_types if kind in DOWNLOADABLE}
+    expected = {mid for item in batch for mid in (
+        (mid for mid, kind in item.content_types if kind in DOWNLOADABLE) if item.content_types else
+        (mid for mid, _text, _date, has_media in item.parts if has_media))}
     if any(len(index.get(mid, [])) != 1 or mid not in record.results or
-           record.results[mid]['status'] == 'failed' or
+           record.results[mid]['status'] not in {'downloaded', 'skipped', 'relocated'} or
            not index[mid][0].is_file() or
            (mid in record.media and record.media[mid].expected_size and
             index[mid][0].stat().st_size != record.media[mid].expected_size)
@@ -2331,15 +2339,10 @@ async def download_group(page: Page, url: str, output: Path, limit: int | None,
             nonlocal existing_index
             if not dry_run:
                 ensure_payload_manifests()
-                expected = {mid for item in batch for mid, _text, _date, has_media in item.parts if has_media}
                 ready = (not pending_reply_target(batch, record, existing_index, root) and
                          selected == {item.mid for item in batch} and
                          failed == before_failed and
-                         all(len(existing_index.get(mid, [])) == 1 and
-                             existing_index[mid][0].is_file() and
-                             (mid not in record.media or not record.media[mid].expected_size or
-                              existing_index[mid][0].stat().st_size == record.media[mid].expected_size)
-                             for mid in expected))
+                         staged_batch_complete(batch, record, existing_index))
                 if ready and has_group_files(pending) and not LINKED_NAME.fullmatch(published.parent.name):
                     published.parent.mkdir(parents=True, exist_ok=True)
                     merge_staged_group(pending,published,record,existing_index,output.resolve().parent/'~archive')

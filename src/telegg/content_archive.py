@@ -127,6 +127,8 @@ def content_payload(item: Message, part: tuple[str, str, int, bool]) -> dict:
         if not detail or detail.startswith('__DETAIL_'):
             raise RuntimeError(f'原消息 m{mid} 的 {kind} 内容元数据不可读取：{detail}')
         media = json.loads(detail)
+        if not isinstance(media, dict):
+            raise RuntimeError(f'原消息 m{mid} 的 {kind} 内容元数据不是对象')
         if kind == 'link_preview':
             webpage = media.get('webpage') or {}
             if webpage.get('photo') or webpage.get('document'):

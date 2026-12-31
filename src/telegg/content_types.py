@@ -6,7 +6,8 @@ from __future__ import annotations
 # 每个选择器代表一个可操作附件；外层容器和内部子节点由调用方去重。
 MEDIA_SELECTOR = '.media-container, .document-container, .audio-container, .sticker-container, .document, .audio, .voice, .sticker'
 DOWNLOADABLE = {'photo', 'document', 'video', 'video_note', 'audio', 'voice', 'sticker', 'animation'}
-METADATA_ONLY = {'text', 'poll', 'contact', 'location', 'venue', 'link_preview'}
+METADATA_ONLY = {'text', 'poll', 'contact', 'location', 'venue', 'link_preview',
+                 'dice', 'giveaway', 'giveaway_results'}
 
 
 def classify(media_type: str, attributes: tuple[str, ...] = ()) -> str:
@@ -32,6 +33,9 @@ def classify(media_type: str, attributes: tuple[str, ...] = ()) -> str:
         'messageMediaGeo': 'location',
         'messageMediaGeoLive': 'location',
         'messageMediaVenue': 'venue',
+        'messageMediaDice': 'dice',
+        'messageMediaGiveaway': 'giveaway',
+        'messageMediaGiveawayResults': 'giveaway_results',
         'messageMediaGame': 'game',
         'messageMediaInvoice': 'invoice',
         'messageMediaStory': 'story',

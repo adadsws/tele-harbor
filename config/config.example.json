@@ -1,5 +1,6 @@
 {
   "groups": [],
+  "proxy": null,
   "output": "downloaded",
   "staging": "downloading/groups",
   "partials": "downloading/partials",
